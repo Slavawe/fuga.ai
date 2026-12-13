@@ -13,6 +13,10 @@ cargo test --release --lib          # 137/137 тестов
 # Python-слой (astral)
 cd astral && pip install -e .
 
+# CUDA-бэкенд (sm_75) + Mojo-ядра
+cd cpp/cuda && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+.venv/bin/python -c "from fuga.workspace import FugaWorkspace; ws = FugaWorkspace(backend='cuda', context_mode='mamba'); print(ws.backend, ws.context_mode)"
+
 # PyO3-мост (fuga_core)
 cd fuga-core && PATH="$HOME/.cargo/bin:$PATH" ../.venv/bin/maturin develop --release
 ```
@@ -30,6 +34,11 @@ cd fuga-core && PATH="$HOME/.cargo/bin:$PATH" ../.venv/bin/maturin develop --rel
 | `astral/models/lang_jepa_adapter.py` | Концепт-пространство (EMA-таргет) |
 | `astral/models/barlow_twins.py` | Анти-коллапс (кросс-корреляция) |
 | `cpp/` | C++-порт FUGA1 (бинарно-совместим) |
+| `cpp/cuda/` | CUDA-арена (512 МБ): VICReg/OWM FP64, полный `HybridCore`-шаг, `mamba_scan.cu` |
+| `fuga/kernels/` | Mojo-ядра (`hybrid_core`, `mamba_ssm`, `hybrid_ops`, ...) |
+| `fuga/workspace.py` | `FugaWorkspace`: единый владелец буферов, `backend="cpu"\|"cuda"`, `context_mode="window"\|"mamba"` |
+| `scripts/train_hybrid.py` | цикл прогрева головы на GPU + чекпойнт с reload |
+| `tests/ablation/` | генератор корпуса и ablation-бенчмарк (Mamba-only / +Memory / Full) |
 
 ## Формат чекпоинтов: FUGA1
 

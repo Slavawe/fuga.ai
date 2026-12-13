@@ -3,6 +3,9 @@
 __pycache__/
 *.pyc
 
+# Mojo
+__mojocache__/
+
 # Rust builds
 target/
 fuga-core/target/
@@ -43,3 +46,7 @@ fuga_downloader
 # Python build artifacts
 *.egg-info/
 __pycache__/
+
+# экспериментальная ветка: бинарные чекпойнты и артефакты CUDA-сборки
+checkpoints/
+cpp/cuda/build/
