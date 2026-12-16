@@ -18,11 +18,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from fuga.mamba_stack import MambaStack  # noqa: E402
+from train_hybrid import load_checkpoint, save_checkpoint  # noqa: E402
 from fuga.workspace import FugaWorkspace  # noqa: E402
 
 DIM = 768
 L = 64
-ARENA_BYTES = 512 * 1024 * 1024
+ARENA_BYTES = 2048 * 1024 * 1024  # 40M-стек не влезает в 512 МБ
 
 
 def bpb(loss):
@@ -81,6 +82,11 @@ def main():
     ap.add_argument("--bytes", type=int, default=65536)
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--eval-windows", type=int, default=64)
+    ap.add_argument("--log", default="train_stack_loss.txt", help="куда писать лосс по шагам")
+    ap.add_argument("--di", type=int, default=768, help="d_inner (влияет на число параметров)")
+    ap.add_argument("--ckpt", default="", help="куда сохранять FUGA2CKP (пусто - не сохранять)")
+    ap.add_argument("--ckpt-every", type=int, default=0)
+    ap.add_argument("--resume", action="store_true", help="продолжить с --ckpt")
     ap.add_argument("--warmup", type=int, default=100)
     ap.add_argument("--lr-final", type=float, default=5e-6)
     ap.add_argument("--target-bpb", type=float, default=0.5)
@@ -93,8 +99,11 @@ def main():
     ws = FugaWorkspace(backend="cuda", context_mode="mamba")
     lib = ws._cuda["lib"]
     stack_off = (ws._cuda_layout_bytes + 255) // 256 * 256
-    stack = MambaStack(lib, stack_off, dim=DIM, layers=6, L=L)
+    stack = MambaStack(lib, stack_off, dim=DIM, layers=6, L=L, di=args.di)
     total = stack_off + stack.end
+    weight_names = ("w_in", "w_conv", "w_out", "a", "b", "c", "delta", "gain")
+    n_params = sum(cnt for name, cnt in stack.per_layer if name in weight_names) * stack.layers
+    print(f"параметров в стеке: {n_params:,} ({n_params / 1e6:.1f}M), di={args.di}")
     print(f"арена: workspace {ws._cuda_layout_bytes} + стек {stack.end} = {total} байт")
     assert total <= ARENA_BYTES, total
 
@@ -102,10 +111,19 @@ def main():
     eval_starts = list(range(0, windows, max(1, windows // args.eval_windows)))[:args.eval_windows]
     print(f"eval: {len(eval_starts)} фиксированных окон")
     dy = array.array("f", [0.0] * (L * DIM))
-    step = 0
+    start_step = 0
+    if args.resume:
+        if not args.ckpt:
+            raise SystemExit("--resume требует --ckpt")
+        header = load_checkpoint(args.ckpt, ws, array.array("Q", [0] * (1024 * 128)),
+                                 stack=(stack_off, stack.end))
+        start_step = header["step"] + 1
+        print(f"resume: шаг {start_step}")
+    logf = open(args.log, "a")
+    step = start_step
     t0 = time.perf_counter()
     losses = []
-    while step < args.steps:
+    while step < start_step + args.steps:
         wi = step % windows
         window = raw[wi * L:(wi + 1) * L]
         target = raw[(wi + 1) * L]
@@ -132,8 +150,16 @@ def main():
             for i in range(DIM):
                 dy[t * DIM + i] = (d_ctx[i] - proj * ctx[i]) / norm / L
         losses.append(batch_loss / L)
+        logf.write(f"{step} {batch_loss / L:.6f}\n")
+        logf.flush()
         stack.backward(dy)
         stack.adamw(step + 1, lr=lr_at(step, args))
+        if args.ckpt and args.ckpt_every and (step + 1) % args.ckpt_every == 0:
+            # стек лежит отдельным регионом арены, поэтому io чекпойнта его не
+            # содержит - передаём секцию stack явно
+            save_checkpoint(args.ckpt, ws, array.array("Q", [0] * (1024 * 128)), 0,
+                            step, stack=(stack_off, stack.end))
+            print(f"  чекпойнт: {args.ckpt} (шаг {step})")
         step += 1
         if step % args.eval_every == 0:
             ev = eval_bpb(ws, stack, x, raw, eval_starts)
@@ -145,6 +171,7 @@ def main():
             if bpb(ev) < args.target_bpb:
                 print(f"ЦЕЛЬ: eval-bpb {bpb(ev):.4f} < {args.target_bpb}")
                 return
+    logf.close()
     recent = losses[-args.eval_every:]
     mean = sum(recent) / len(recent)
     print(f"финал: bpb {bpb(mean):.4f} (цель {args.target_bpb})")

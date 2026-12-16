@@ -42,7 +42,7 @@ def accumulate(mut counts: List[UInt32], src_addr: Int, shift: Int):
             counts[(bit + shift) & MASK] += 1
 
 
-def select_top(counts: List[UInt32], target: Int, out_addr: Int):
+def select_top(counts: List[UInt32], target: Int, out_addr: Int, mut hist: List[Int]):
     var outp = Pointer[mut=True, UInt64, MutUntrackedOrigin](unsafe_from_address=out_addr)
     for i in range(SDR_WORDS):
         outp[unsafe_offset=i] = 0
@@ -55,9 +55,12 @@ def select_top(counts: List[UInt32], target: Int, out_addr: Int):
     if maxc == 0:
         return
 
-    var hist = List[Int](capacity=maxc + 1)
-    for _ in range(maxc + 1):
+    # hist переиспользуется между вызовами: растём до maxc+1 и обнуляем только
+    # используемый префикс (в батче это убирает 128 аллокаций на шаг).
+    while len(hist) < maxc + 1:
         hist.append(0)
+    for i in range(maxc + 1):
+        hist[i] = 0
     for i in range(SDR_DIM):
         var c = Int(counts[i])
         if c > 0:
@@ -109,7 +112,8 @@ def structure_sdr_from_sdrs(tokens_obj: PythonObject, n_obj: PythonObject, out_o
     var tokens_addr = Int(py=tokens_obj)
     for pos in range(n):
         accumulate(counts, tokens_addr + pos * SDR_WORDS * 8, (pos * STRUCTURE_STRIDE) & MASK)
-    select_top(counts, STRUCTURE_TARGET, Int(py=out_obj))
+    var hist = List[Int]()
+    select_top(counts, STRUCTURE_TARGET, Int(py=out_obj), hist)
     return PythonObject(0)
 
 
@@ -131,7 +135,34 @@ def encode_bytes_sdr(bytes_obj: PythonObject, n_obj: PythonObject, out_obj: Pyth
                 var bit = base + Int(count_trailing_zeros(w))
                 w &= w - 1
                 counts[(bit + shift) & MASK] += 1
-    select_top(counts, ENCODE_TARGET, Int(py=out_obj))
+    var hist = List[Int]()
+    select_top(counts, ENCODE_TARGET, Int(py=out_obj), hist)
+    return PythonObject(0)
+
+
+def encode_bytes_sdr_batch(bytes_obj: PythonObject, n_obj: PythonObject, out_obj: PythonObject) raises -> PythonObject:
+    # Все префиксы окна за один переход Python->Mojo: счётчики копятся
+    # инкрементально (O(n) вместо O(n^2)), слот t - SDR префикса длиной t+1.
+    var n = Int(py=n_obj)
+    if n < 0:
+        return PythonObject(-1)
+    var bp = Pointer[mut=True, UInt8, MutUntrackedOrigin](unsafe_from_address=Int(py=bytes_obj))
+    var out_addr = Int(py=out_obj)
+    var counts = List[UInt32](capacity=SDR_DIM)
+    for _ in range(SDR_DIM):
+        counts.append(0)
+    var hist = List[Int]()
+    for pos in range(n):
+        var sdr = sparsify(deterministic_hv(fnv1a_byte(bp[unsafe_offset=pos])))
+        var shift = (pos * STRUCTURE_STRIDE) & MASK
+        for wi in range(SDR_WORDS):
+            var w = sdr[wi]
+            var base = wi * 64
+            while w != 0:
+                var bit = base + Int(count_trailing_zeros(w))
+                w &= w - 1
+                counts[(bit + shift) & MASK] += 1
+        select_top(counts, ENCODE_TARGET, out_addr + pos * SDR_WORDS * 8, hist)
     return PythonObject(0)
 
 
@@ -141,6 +172,7 @@ def PyInit_sdr_structure() abi("C") -> PythonObject:
         var m = PythonModuleBuilder("sdr_structure")
         m.def_function[structure_sdr_from_sdrs]("structure_sdr_from_sdrs", docstring="tokens[n] -> SDR at out_addr.")
         m.def_function[encode_bytes_sdr]("encode_bytes_sdr", docstring="bytes[n] -> SDR at out_addr.")
+        m.def_function[encode_bytes_sdr_batch]("encode_bytes_sdr_batch", docstring="bytes[n] -> n prefix SDRs at out_addr.")
         return m.finalize()
     except e:
         abort(String("error creating sdr_structure:", e))

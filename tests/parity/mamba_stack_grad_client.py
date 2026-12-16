@@ -133,12 +133,14 @@ def run(tol=ATOL):
 
     worst = 0.0
     for l in range(NL):
-        for name, cnt in (("dw_in", 2 * DI * DM), ("dw_out", DM * DI), ("da", DI * DS),
-                          ("db", L * DS), ("ddelta", L * DI), ("dgain", DM)):
+        for name, cnt in (("dw_in", 2 * DI * DM), ("dw_out", DM * DI),
+                          ("dw_conv", DI * DC), ("da", DI * DS), ("db", L * DS),
+                          ("dc", L * DS), ("ddelta", L * DI), ("dgain", DM)):
             G = dl(o[f"l{l}_{name}"], cnt)
             k = max(range(cnt), key=lambda i: abs(G[i]))
-            pname = {"dw_in": "w_in", "dw_out": "w_out", "da": "a", "db": "b",
-                     "ddelta": "delta", "dgain": "gain"}[name]
+            pname = {"dw_in": "w_in", "dw_out": "w_out", "dw_conv": "w_conv",
+                     "da": "a", "db": "b", "dc": "c", "ddelta": "delta",
+                     "dgain": "gain"}[name]
             orig = ps[l][pname][k]
             ps[l][pname][k] = orig + FD_EPS
             lp = loss()
@@ -180,8 +182,9 @@ def scratch_poisoning():
     x = array.array("f", [random.uniform(-0.3, 0.3) for _ in range(L * DM)])
     dy = array.array("f", [random.uniform(-0.5, 0.5) for _ in range(L * DM)])
     names = [(f"l{l}_{n}", c) for l in range(NL)
-             for n, c in (("dw_in", 2 * DI * DM), ("dw_out", DM * DI), ("da", DI * DS),
-                          ("db", L * DS), ("ddelta", L * DI))]
+             for n, c in (("dw_in", 2 * DI * DM), ("dw_out", DM * DI),
+                          ("dw_conv", DI * DC), ("da", DI * DS), ("db", L * DS),
+                          ("dc", L * DS), ("ddelta", L * DI), ("dgain", DM))]
 
     def zero_grads():
         # db/dc/dgain копятся atomicAdd - без обнуления второй прогон не сравним
@@ -200,11 +203,18 @@ def scratch_poisoning():
     ul(o["norm"], [nan] * (L * DM))
     zero_grads()
     st.backward(dy)
+    # db/dc/dgain/dw_conv копятся atomicAdd - порядок сложения недетерминирован,
+    # поэтому для них допуск f32, для остальных - побитовое равенство
+    atomic = ("db", "dc", "dgain", "dw_conv")
     for n, c in names:
         got = dl(o[n], c)
         assert all(g == g for g in got), f"{n}: NaN в градиенте - backward читал затёртый scratch"
         worst = max(abs(a - b) for a, b in zip(got, clean[n]))
-        assert worst == 0.0, f"{n}: расхождение с чистым прогоном {worst:.3e}"
+        scale = max(1e-12, max(abs(v) for v in clean[n]))
+        if n.endswith(atomic):
+            assert worst / scale <= 1e-5, f"{n}: {worst / scale:.3e} больше f32-шума"
+        else:
+            assert worst == 0.0, f"{n}: расхождение с чистым прогоном {worst:.3e}"
     print(f"scratch poisoning: OK ({len(names)} буферов совпали побитово)")
 
 

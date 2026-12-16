@@ -15,7 +15,7 @@ SDR_WORDS = 128
 _KERNELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CUDA_LIB = os.path.join(_ROOT, "cpp", "cuda", "build", "libfuga_cuda.so")
-_CUDA_ARENA_BYTES = 512 * 1024 * 1024  # Стадия 8.2: W/KAN/patch + Mamba
+_CUDA_ARENA_BYTES = 2048 * 1024 * 1024  # 40M-стек: веса+градиенты+2 момента не влезают в 512 МБ
 
 
 def cuda_available():

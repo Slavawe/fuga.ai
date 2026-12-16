@@ -146,7 +146,7 @@ def main():
 CHECKPOINT_VERSION = 2
 
 
-def save_checkpoint(path, ws, entries, slots_used, step):
+def save_checkpoint(path, ws, entries, slots_used, step, stack=None):
     """Атомарный чекпойнт FUGA2CKP v2: арена + голова + AdamW + MemoryStore.
 
     Секции в порядке записи: io | ctrl | head | bh_m1 | bh_m2 | memory.
@@ -176,6 +176,13 @@ def save_checkpoint(path, ws, entries, slots_used, step):
     sections = [("io", io), ("ctrl", ctrl), ("head", head),
                 ("bh_m1", m1), ("bh_m2", m2), ("memory", entries),
                 ("mamba_h", mamba_h)]
+    if stack is not None:
+        # stack = (смещение, длина) региона MambaStack в арене. В регионе сразу
+        # веса, градиенты, моменты AdamW и scratch, поэтому секция одна.
+        stack_off, stack_len = stack
+        raw = array.array("B", bytes(stack_len))
+        lib.fuga_cuda_download(stack_off, ctypes.c_void_p(raw.buffer_info()[0]), stack_len)
+        sections.append(("stack", raw))
     header = json.dumps({
         "format_version": CHECKPOINT_VERSION,
         "dim": ws.dim, "io": len(io), "ctrl": len(ctrl),
@@ -192,7 +199,7 @@ def save_checkpoint(path, ws, entries, slots_used, step):
     os.replace(tmp, path)
 
 
-def load_checkpoint(path, ws, entries=None):
+def load_checkpoint(path, ws, entries=None, stack=None):
     """Читает FUGA2CKP v1/v2. entries (array('Q')) восстанавливает MemoryStore.
 
     v1 не содержит моментов AdamW головы и bh_t: после resume оптимизатор
@@ -211,6 +218,7 @@ def load_checkpoint(path, ws, entries=None):
         m1 = m2 = None
         memory = b""
         mamba_h = b""
+        stack_raw = b""
         if version == 1:
             raw = f.read(header["io"] * 4)
             assert len(raw) == header["io"] * 4, "короткое чтение io"
@@ -237,6 +245,7 @@ def load_checkpoint(path, ws, entries=None):
             m2.frombytes(blobs["bh_m2"])
             memory = blobs["memory"]
             mamba_h = blobs["mamba_h"]
+            stack_raw = blobs.get("stack", b"")
 
     assert header["dim"] == ws.dim, (header["dim"], ws.dim)
     assert header["backend"] == ws.backend, (header["backend"], ws.backend)
@@ -258,6 +267,11 @@ def load_checkpoint(path, ws, entries=None):
     if entries is not None:
         assert len(memory) == len(entries) * 8, (len(memory), len(entries) * 8)
         entries[:] = array.array("Q", memory)
+    if stack is not None and stack_raw:
+        stack_off, stack_len = stack
+        assert len(stack_raw) == stack_len, (len(stack_raw), stack_len)
+        buf = array.array("B", stack_raw)
+        lib.fuga_cuda_upload(stack_off, ctypes.c_void_p(buf.buffer_info()[0]), stack_len)
     if mamba_h:
         restored = array.array("f")
         restored.frombytes(mamba_h)

@@ -530,14 +530,16 @@ __global__ void byte_head_ce_kernel(float *logits, const float *target, float *l
     int b = threadIdx.x;
     int t = (int)target[0];
     float lt = (b < vocab) ? logits[t] : 0.0f;  // логит таргета до редукций
-    if (b < vocab) red[b] = logits[b];
+    // vocab ≤ 256: хвост red[vocab..255] обязан быть -inf, иначе max/сумма
+    // захватывают неинициализированную разделяемую память
+    red[b] = (b < vocab) ? logits[b] : -INFINITY;
     __syncthreads();
     for (int stride = 128; stride > 0; stride >>= 1) {
         if (b < stride && red[b + stride] > red[b]) red[b] = red[b + stride];
         __syncthreads();
     }
     float mx = red[0];
-    if (b < vocab) red[b] = expf(logits[b] - mx);
+    red[b] = (b < vocab) ? expf(logits[b] - mx) : 0.0f;
     __syncthreads();
     for (int stride = 128; stride > 0; stride >>= 1) {
         if (b < stride) red[b] += red[b + stride];
@@ -1233,8 +1235,10 @@ int fuga_cuda_mamba_block_arena(int64_t x_off, int64_t w_in_off, int64_t w_conv_
     // B и C не должны перекрываться: пишем выход в silu_u2-область временно? нет -
     // используем ss как выход (L*di уже не нужен) нельзя: размер dm*L > L*di.
     // Поэтому выход пишем в y через отдельный буфер tmp_out = h (h уже не нужен после скана).
+    // (T,N) с lda = di: A задаётся k×m = di×dm, и w_out[o*di+i] = A(i,o).
+    // При lda = dm это было нелегально при di > dm (SGEMM parameter 8).
     CUBLAS_CHECK(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, (int)dm, (int)L, (int)di,
-                            &alpha, w_out, (int)dm, y, (int)di, &beta, yo, (int)dm));
+                            &alpha, w_out, (int)di, y, (int)di, &beta, yo, (int)dm));
     cudaDeviceSynchronize();
     return cudaGetLastError() == cudaSuccess ? FUGA_CUDA_OK : FUGA_CUDA_CUDA_ERR;
 }
@@ -1419,7 +1423,7 @@ int fuga_cuda_byte_head_step_arena(int64_t ctx_off, int64_t w_off, int64_t logit
     int64_t t = (int64_t)hctrl[0];
     float lr = hctrl[1], beta1 = hctrl[2], beta2 = hctrl[3], eps = hctrl[4], wd = hctrl[5];
     if (ctx_off + dim * 4 > g_arena_bytes || w_off + vocab * dim * 4 > g_arena_bytes ||
-        logits_off + vocab * 4 > g_arena_bytes || m1_off + vocab * dim * 4 > g_arena_bytes ||
+        logits_off + 2 * vocab * 4 > g_arena_bytes || m1_off + vocab * dim * 4 > g_arena_bytes ||
         m2_off + vocab * dim * 4 > g_arena_bytes || loss_off + 4 > g_arena_bytes ||
         target_off + 4 > g_arena_bytes) {
         return FUGA_CUDA_BAD_ARG;
@@ -1461,7 +1465,23 @@ int fuga_cuda_mamba_block_backward_arena(int64_t x_off, int64_t w_in_off, int64_
     //       d_gate[L*di] | d_g[L*di] | d_ckpt[L*di*ds]
     int64_t ws_need = (L * 2 * di + 6 * L * di + di * ds + L * dm + L * 2 * di + 3 * L * di
                        + L * di + L * di * ds) * 4;
-    if (ws_b_off < 0 || ws_b_off + ws_need > g_arena_bytes) return FUGA_CUDA_BAD_ARG;
+    // границы всех регионов (EGM M1): forward их проверяет, backward - нет
+    if (x_off < 0 || w_in_off < 0 || w_conv_off < 0 || w_out_off < 0 || a_off < 0 ||
+        b_off < 0 || c_off < 0 || delta_off < 0 || dy_off < 0 || dx_off < 0 ||
+        dw_in_off < 0 || dw_conv_off < 0 || dw_out_off < 0 || da_off < 0 ||
+        db_off < 0 || dc_off < 0 || ddelta_off < 0 || ws_b_off < 0 ||
+        x_off + L * dm * 4 > g_arena_bytes || w_in_off + 2 * di * dm * 4 > g_arena_bytes ||
+        w_conv_off + di * dconv * 4 > g_arena_bytes ||
+        w_out_off + dm * di * 4 > g_arena_bytes || a_off + di * ds * 4 > g_arena_bytes ||
+        b_off + L * ds * 4 > g_arena_bytes || c_off + L * ds * 4 > g_arena_bytes ||
+        delta_off + L * di * 4 > g_arena_bytes || dy_off + L * dm * 4 > g_arena_bytes ||
+        dx_off + L * dm * 4 > g_arena_bytes || dw_in_off + 2 * di * dm * 4 > g_arena_bytes ||
+        dw_conv_off + di * dconv * 4 > g_arena_bytes ||
+        dw_out_off + dm * di * 4 > g_arena_bytes || da_off + di * ds * 4 > g_arena_bytes ||
+        db_off + L * ds * 4 > g_arena_bytes || dc_off + L * ds * 4 > g_arena_bytes ||
+        ddelta_off + L * di * 4 > g_arena_bytes || ws_b_off + ws_need > g_arena_bytes) {
+        return FUGA_CUDA_BAD_ARG;
+    }
     float *w = g_arena + ws_b_off / 4;
     float *u = w, *u1 = u + L * 2 * di, *u2 = u1 + L * di, *zpre = u2 + L * di;
     float *g = zpre + L * di, *ss = g + L * di, *h = ss + L * di;
@@ -1523,6 +1543,7 @@ int fuga_cuda_mamba_block_backward_arena(int64_t x_off, int64_t w_in_off, int64_
                                                          dw_conv, (int)L, (int)di, (int)dconv);
     // 6) join d_u = [d_u1 | d_u2]; dW_in = d_uᵀ·x ; dx = d_u·W_in
     join_halves<<<(int)((L * di + 255) / 256), 256>>>(d_u1, d_u2, d_u, (int)L, (int)di);
+    cudaDeviceSynchronize();  // M5: join_halves пишет d_u, следующий GEMM читает его
     // dw_in[o,i] = Σ_t d_u[t,o]·x[t,i]: C_cm(m=dm, n=2di) = A(dm×L)·B(L×2di),
     // A = x (lda=dm), B = d_u (ldb=2di); ldc=dm -> row-major [o][i].
     CUBLAS_CHECK(cublasSgemm(g_blas, CUBLAS_OP_N, CUBLAS_OP_T, (int)dm, (int)(2 * di), (int)L,
@@ -1566,6 +1587,9 @@ int fuga_cuda_rmsnorm_backward_arena(int64_t dy_off, int64_t x_off, int64_t gain
                                     int64_t rms_off, int64_t dx_off, int64_t dgain_off,
                                     int64_t L, int64_t d) {
     if (!g_ready || d <= 0 || L <= 0) return FUGA_CUDA_BAD_ARG;
+    // отрицательные смещения: проверка "off + n > arena" их не ловит (EGM M2)
+    if (dy_off < 0 || x_off < 0 || gain_off < 0 || rms_off < 0 || dx_off < 0 ||
+        dgain_off < 0) return FUGA_CUDA_BAD_ARG;
     if (dy_off + L * d * 4 > g_arena_bytes || x_off + L * d * 4 > g_arena_bytes ||
         gain_off + d * 4 > g_arena_bytes || rms_off + L * 4 > g_arena_bytes ||
         dx_off + L * d * 4 > g_arena_bytes || dgain_off + d * 4 > g_arena_bytes) {
@@ -1597,7 +1621,8 @@ int fuga_cuda_conv1d_backward_arena(int64_t d_out_off, int64_t in_off, int64_t z
 }
 
 int fuga_cuda_add_arena(int64_t dst_off, int64_t src_off, int64_t n) {
-    if (!g_ready || n <= 0 || dst_off + n * 4 > g_arena_bytes || src_off + n * 4 > g_arena_bytes) {
+    if (!g_ready || n <= 0 || dst_off < 0 || src_off < 0 ||
+        dst_off + n * 4 > g_arena_bytes || src_off + n * 4 > g_arena_bytes) {
         return FUGA_CUDA_BAD_ARG;
     }
     add_inplace_kernel<<<(int)((n + 255) / 256), 256>>>(g_arena + dst_off / 4,
@@ -1609,6 +1634,7 @@ int fuga_cuda_adamw_arena(int64_t w_off, int64_t grad_off, int64_t m_off, int64_
                          int64_t n, int64_t t, const float *hparams) {
     // hparams: [lr, beta1, beta2, eps, wd]
     if (!g_ready || n <= 0 || hparams == nullptr) return FUGA_CUDA_BAD_ARG;
+    if (w_off < 0 || grad_off < 0 || m_off < 0 || v_off < 0) return FUGA_CUDA_BAD_ARG;
     if (w_off + n * 4 > g_arena_bytes || grad_off + n * 4 > g_arena_bytes ||
         m_off + n * 4 > g_arena_bytes || v_off + n * 4 > g_arena_bytes) {
         return FUGA_CUDA_BAD_ARG;
