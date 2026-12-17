@@ -18,6 +18,8 @@ import array
 import math
 import random
 
+import numpy as np
+
 NEG_INF = float("-inf")
 
 
@@ -43,6 +45,17 @@ def allowed_bytes(prefix: bytes, ascii_only: bool = False) -> list[int]:
 def trim_partial_utf8(data: bytes) -> bytes:
     """Отбросить незакрытый многобайтовый символ в конце."""
     return data.decode("utf-8", "ignore").encode("utf-8")
+
+
+def _apply_repetition_penalty(logits, recent, penalty: float):
+    """CTRL-style штраф: у недавно встречавшихся байтов логиты делятся (penalty>1)."""
+    if penalty == 1.0:
+        return logits
+    out = list(logits)
+    for b in recent:
+        v = out[b]
+        out[b] = v / penalty if v > 0 else v * penalty
+    return out
 
 
 def _softmax_sample(logits, temperature: float, top_k: int, top_p: float, rng):
@@ -76,7 +89,8 @@ def _softmax_sample(logits, temperature: float, top_k: int, top_p: float, rng):
 
 def generate(stack, context: bytes, max_bytes: int = 64, temperature: float = 0.0,
              top_k: int = 0, top_p: float = 1.0, stops=(), rng=None,
-             utf8: bool = True, ascii_only: bool = False):
+             utf8: bool = True, ascii_only: bool = False,
+             repetition_penalty: float = 1.0, repetition_window: int = 16):
     """Продолжить context байтами; returns (context + generated, generated).
 
     stack - UnifiedStack с загруженным чекпойнтом (L = его длина окна).
@@ -84,6 +98,8 @@ def generate(stack, context: bytes, max_bytes: int = 64, temperature: float = 0.
     (байты стопа в результат не входят). rng - random.Random или None.
     utf8 - маскировать невалидные UTF-8-продолжения и не рвать символы.
     ascii_only - разрешать только ASCII (код без кириллицы/спецсимволов).
+    repetition_penalty - штраф за байты из последних repetition_window
+    сгенерированных (1.0 - выключен); лечит залипание в пробелы и циклы.
     """
     L = stack.L
     ctx = bytes(context)
@@ -93,6 +109,10 @@ def generate(stack, context: bytes, max_bytes: int = 64, temperature: float = 0.
             return ctx, b""
     for _ in range(max_bytes):
         window = (b"\x00" * L + ctx)[-L:]
+        # байты окна: нужны стеку при context_mode='hourglass' (SpaceByte-маска
+        # строится из текущего окна и обязана сдвигаться вместе с ним)
+        if getattr(stack, "context_mode", "mamba") == "hourglass":
+            stack._window = np.frombuffer(window, dtype=np.uint8)
         prefix_bits, _, _ = stack._encode_prefixes(window)
         m_in = stack._project_sequence(prefix_bits)
         out_np = stack._loop_forward(m_in)
@@ -109,6 +129,8 @@ def generate(stack, context: bytes, max_bytes: int = 64, temperature: float = 0.
             allowed = None
         if allowed is not None:
             logits = [v if b in allowed else NEG_INF for b, v in enumerate(logits)]
+        logits = _apply_repetition_penalty(logits, set(out[-repetition_window:]),
+                                          repetition_penalty)
         b = _softmax_sample(logits, temperature, top_k, top_p, rng)
         ctx += bytes([b])
         out.append(b)

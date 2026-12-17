@@ -22,9 +22,14 @@ import numpy as np
 class HourglassStack:
     """Один Hourglass-модуль [L, Db] -> [L, Db] в арене (веса, градиенты, AdamW)."""
 
-    def __init__(self, lib, arena_off, L=256, dim_byte=32, dim_mid=16, layers=2, seed=0):
+    def __init__(self, lib, arena_off, L=256, dim_byte=32, dim_mid=16, layers=2, seed=0,
+                 chunking="fixed"):
+        """chunking: 'fixed' - P=4; 'spacebyte' - чанки по маске разделителей."""
         if L % 4 != 0:
             raise ValueError(f"L: нужен кратный 4, есть {L}")
+        if chunking not in ("fixed", "spacebyte"):
+            raise ValueError(f"chunking: {chunking!r} (ожидается fixed|spacebyte)")
+        self.chunking = chunking
         self.lib = lib
         self.L = int(L)
         self.dim = int(dim_byte)  # имя как у MambaStack (вход/выход [L, dim])
@@ -34,6 +39,8 @@ class HourglassStack:
         lib.fuga_cuda_hourglass_forward_arena.argtypes = [ctypes.c_int64] * 7
         lib.fuga_cuda_hourglass_backward_arena.argtypes = ([ctypes.c_int64] * 7
                                                           + [ctypes.c_int64] * 2)
+        lib.fuga_cuda_hourglass_forward_spacebyte_arena.argtypes = [ctypes.c_int64] * 8
+        lib.fuga_cuda_hourglass_backward_spacebyte_arena.argtypes = [ctypes.c_int64] * 10
         lib.fuga_cuda_hourglass_p_floats.restype = ctypes.c_int64
         lib.fuga_cuda_hourglass_ws_floats.restype = ctypes.c_int64
         lib.fuga_cuda_hourglass_layer_off.restype = ctypes.c_int64
@@ -54,7 +61,7 @@ class HourglassStack:
             raise ValueError("HourglassStack: неверные размеры")
 
         # крупные области: p | dp | m | v | ws | clip(double+float) |
-        # io: x | out | dy | dx ([L, dim] каждая)
+        # io: x | out | dy | dx ([L, dim] каждая) | starts [M] int32 (spacebyte)
         cursor = (arena_off + 255) // 256 * 256
         n_io = self.L * self.dim
         self.off = {}
@@ -62,7 +69,8 @@ class HourglassStack:
                             ("m", self.p_floats), ("v", self.p_floats),
                             ("ws", self.ws_floats), ("clip", 3),
                             ("io_x", n_io), ("io_out", n_io),
-                            ("io_dy", n_io), ("io_dx", n_io)):
+                            ("io_dy", n_io), ("io_dx", n_io),
+                            ("starts", self.L // 4)):
             self.off[name] = cursor
             cursor += count * 4
         self.end = cursor  # конец участка арены (как у MambaStack)
@@ -167,16 +175,40 @@ class HourglassStack:
         return 4 * Db + Db + Db * Dm + Dm + 4 * Db + Dm * Db + Db + 4 * Db + Db
 
     # --- проход -----------------------------------------------------------
-    def forward(self, x):
-        """x [L, dim] -> array.array('f') [L·dim] (формат MambaStack)."""
+    def forward(self, x, tokens=None):
+        """x [L, dim] -> array.array('f') [L·dim] (формат MambaStack).
+
+        tokens [L] - байтовые коды окна; обязательны при chunking='spacebyte'.
+        """
         x_off, out_off = self.off["io_x"], self.off["io_out"]
         xb = np.ascontiguousarray(x, dtype=np.float32).reshape(self.L, self.dim)
         self._upload_to(x_off, xb)
-        rc = self.lib.fuga_cuda_hourglass_forward_arena(
-            x_off, self.off["p"], self.off["ws"], self.L, self.dim, self.dim_mid,
-            self.layers, out_off)
+        if self.chunking == "spacebyte":
+            self._upload_starts(tokens)
+            rc = self.lib.fuga_cuda_hourglass_forward_spacebyte_arena(
+                x_off, self.off["p"], self.off["ws"], self.off["starts"], self.L,
+                self.dim, self.dim_mid, self.layers, out_off)
+        else:
+            rc = self.lib.fuga_cuda_hourglass_forward_arena(
+                x_off, self.off["p"], self.off["ws"], self.L, self.dim, self.dim_mid,
+                self.layers, out_off)
         assert rc == 0, f"hourglass_forward rc={rc}"
         return self._download_at(out_off, self.L * self.dim)
+
+    def _upload_starts(self, tokens):
+        """Начала чанков SpaceByte по байтам окна -> int32 в арене.
+
+        tokens [L] - байтовые коды окна (0..255). Маска детерминирована,
+        поэтому backward переиспользует starts из forward.
+        """
+        from fuga.hourglass import chunk_starts
+        if tokens is None:
+            raise ValueError("spacebyte: нужны байтовые коды окна (tokens)")
+        tok = np.asarray(tokens).ravel()
+        if tok.size != self.L:
+            raise ValueError(f"tokens: нужен [{self.L}], есть {tok.shape}")
+        starts = chunk_starts(tok.astype(np.int64), self.L // 4).astype(np.int32)
+        self._upload_to(self.off["starts"], starts)
 
     def backward(self, d):
         """d [L, dim] -> dL/dx [L, dim] (array.array('f')); копит dp.
@@ -186,9 +218,15 @@ class HourglassStack:
         x_off, dy_off, dx_off = self.off["io_x"], self.off["io_dy"], self.off["io_dx"]
         db = np.ascontiguousarray(d, dtype=np.float32).reshape(self.L, self.dim)
         self._upload_to(dy_off, db)
-        rc = self.lib.fuga_cuda_hourglass_backward_arena(
-            x_off, self.off["p"], self.off["ws"], dy_off, self.off["dp"], dx_off,
-            self.L, self.dim, self.dim_mid, self.layers)
+        if self.chunking == "spacebyte":
+            # starts загружены forward-ом: маска детерминирована по окну
+            rc = self.lib.fuga_cuda_hourglass_backward_spacebyte_arena(
+                x_off, self.off["p"], self.off["ws"], self.off["starts"], dy_off,
+                self.off["dp"], dx_off, self.L, self.dim, self.dim_mid, self.layers)
+        else:
+            rc = self.lib.fuga_cuda_hourglass_backward_arena(
+                x_off, self.off["p"], self.off["ws"], dy_off, self.off["dp"], dx_off,
+                self.L, self.dim, self.dim_mid, self.layers)
         assert rc == 0, f"hourglass_backward rc={rc}"
         return self._download_at(dx_off, self.L * self.dim)
 

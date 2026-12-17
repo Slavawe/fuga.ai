@@ -169,6 +169,20 @@ int fuga_cuda_hourglass_backward_arena(int64_t x_off, int64_t p_off, int64_t ws_
                                       int64_t L, int64_t Db, int64_t Dm,
                                       int64_t layers);
 
+/* SpaceByte-разбиение: starts [M=L/4] int32 в арене - начала чанков
+ * (starts[0]=0, возрастают; хвост последнего чанка - до L). Тот же
+ * статический буфер [B, M, D_mid]; сводка чанка j отдаётся чанку j+1. */
+int fuga_cuda_hourglass_forward_spacebyte_arena(int64_t x_off, int64_t p_off,
+                                               int64_t ws_off, int64_t starts_off,
+                                               int64_t L, int64_t Db, int64_t Dm,
+                                               int64_t layers, int64_t out_off);
+int fuga_cuda_hourglass_backward_spacebyte_arena(int64_t x_off, int64_t p_off,
+                                                int64_t ws_off, int64_t starts_off,
+                                                int64_t dy_off, int64_t dp_off,
+                                                int64_t dx_off, int64_t L,
+                                                int64_t Db, int64_t Dm,
+                                                int64_t layers);
+
 #ifdef __cplusplus
 }
 #endif

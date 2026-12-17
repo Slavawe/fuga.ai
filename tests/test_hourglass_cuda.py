@@ -43,11 +43,12 @@ def _make(lib, seed=0):
     return hg
 
 
-def _numpy_model(hg):
-    """numpy-эталон, параметры которого скопированы из HourglassStack."""
+def _numpy_model(hg, p=None):
+    """numpy-эталон, параметры которого скопированы из HourglassStack (или p)."""
     from fuga.hourglass import Hourglass
     m = Hourglass(dim_byte=D_BYTE, dim_mid=D_MID, trunk_layers=LAYERS, seed=999)
-    p = hg.params_view()
+    if p is None:
+        p = hg.params_view()
     db, dm = D_BYTE, D_MID
     c = 0
     m.conv_byte_w = p[c:c + 4 * db].reshape(4, db).astype(np.float64); c += 4 * db
@@ -173,3 +174,105 @@ def test_adamw_updates_params(lib):
     p1 = hg.params_view()
     assert not np.array_equal(p0, p1)
     assert np.all(np.isfinite(p1))
+
+
+# --- SpaceByte-разбиение в CUDA --------------------------------------------
+
+def _tokens(seed=0):
+    rng = np.random.default_rng(seed)
+    # правдоподобный код: частые разделители, чтобы маска была нетривиальной
+    alphabet = np.frombuffer(b'def return(){}:;\n    abcxyz', dtype=np.uint8)
+    return rng.choice(alphabet, 256).astype(np.uint8)
+
+
+def _numpy_out_spacebyte(m, x, tokens):
+    """Выход numpy-эталона при chunking='spacebyte' (без головы)."""
+    from fuga.hourglass import P, _causal_depthwise_conv, _segment_mean, _segment_repeat
+    from fuga.hourglass import chunk_starts
+    L = x.shape[0]
+    h_byte = _causal_depthwise_conv(x, m.conv_byte_w, m.conv_byte_b)
+    starts = chunk_starts(tokens.astype(np.int64), L // P)
+    h_mid = _segment_mean(h_byte, starts) @ m.down_w + m.down_b
+    h_trunk = h_mid
+    for p in m.trunk:
+        h_trunk = m._trunk_block(h_trunk, p)
+    h_shift = np.concatenate([np.zeros_like(h_trunk[:1]), h_trunk[:-1]])
+    up = _segment_repeat(h_shift, starts, L) @ m.up_w + m.up_b
+    up = up + m.phase[np.arange(L) % P]
+    return _causal_depthwise_conv(up, m.intra_w, m.intra_b) + h_byte
+
+
+def test_spacebyte_forward_matches_reference(lib):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte")
+    tok = _tokens(0)
+    x = np.random.default_rng(0).standard_normal((256, D_BYTE)).astype(np.float32)
+    got = np.frombuffer(hg.forward(x, tokens=tok), dtype=np.float32).reshape(256, D_BYTE)
+    ref = _numpy_out_spacebyte(_numpy_model(hg), x.astype(np.float64), tok)
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("which", ["conv_b_w", "down_w", "up_w", "l0_out_w"])
+def test_spacebyte_gradients_match_finite_differences(lib, which):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte")
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    tok = _tokens(1)
+    dy = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    hg.forward(x, tokens=tok)
+    hg.backward(dy)
+    grads = hg.grads_view()
+    db, dm = D_BYTE, D_MID
+    idx = {"conv_b_w": np.arange(4 * db),
+           "down_w": 4 * db + db + np.arange(db * dm),
+           "up_w": 4 * db + db + db * dm + dm + 4 * db + np.arange(dm * db)}
+    if which.startswith("l0_"):
+        lo = int(lib.fuga_cuda_hourglass_layer_off(db, dm, 0))
+        idx[which] = lo + 12 * dm + np.arange(dm * dm)  # out_w
+    sel = idx[which]
+    p = hg.params_view()
+    # FD - в float64 на numpy-эталоне с теми же параметрами: у float32-форварда
+    # CUDA шум кривизны при eps=1e-2 сопоставим с самим градиентом
+    eps = 1e-5
+    m = _numpy_model(hg)
+    x64 = x.astype(np.float64)
+    dy64 = dy.astype(np.float64)
+
+    def loss(pv):
+        m_ref = _numpy_model(hg, pv)
+        return float(np.dot(_numpy_out_spacebyte(m_ref, x64, tok).ravel(), dy64.ravel()))
+
+    num = np.zeros(len(sel))
+    for i, pi in enumerate(sel):
+        pp = p.copy(); pp[pi] += eps
+        pm = p.copy(); pm[pi] -= eps
+        num[i] = (loss(pp) - loss(pm)) / (2 * eps)
+    np.testing.assert_allclose(grads[sel], num, rtol=2e-2, atol=2e-3,
+                               err_msg=f"градиент {which}")
+
+
+def test_spacebyte_backward_dx(lib):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte")
+    rng = np.random.default_rng(2)
+    x = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    tok = _tokens(2)
+    dy = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    hg.forward(x, tokens=tok)
+    dx = np.frombuffer(hg.backward(dy), dtype=np.float32)
+    eps = 1e-2
+    sel = rng.choice(256 * D_BYTE, 8, replace=False)
+    num = np.zeros(len(sel))
+    for i, j in enumerate(sel):
+        xp = x.ravel().copy(); xp[j] += eps
+        lp = float(np.dot(np.frombuffer(hg.forward(xp.reshape(256, D_BYTE), tokens=tok),
+                                       dtype=np.float32), dy.ravel()))
+        xm = x.ravel().copy(); xm[j] -= eps
+        lm = float(np.dot(np.frombuffer(hg.forward(xm.reshape(256, D_BYTE), tokens=tok),
+                                       dtype=np.float32), dy.ravel()))
+        num[i] = (lp - lm) / (2 * eps)
+    np.testing.assert_allclose(dx[sel], num, rtol=2e-2, atol=2e-3)

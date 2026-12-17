@@ -36,6 +36,59 @@ def _rmsnorm(x, gain, eps=1e-6):
     return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps) * gain
 
 
+def chunk_starts(tokens, n_chunks, boundary=set(b'\n(){}:;')):
+    """Начала чанков SpaceByte: детерминированные границы по разделителям.
+
+    tokens - 1-D последовательность байтовых кодов окна. Чанк кончается на
+    байтах из boundary; если границ в окне больше n_chunks, берутся первые
+    n_chunks-1 (переполненный хвост сливается в последний чанк) - так число
+    чанков всегда ровно n_chunks и статический буфер [B, n_chunks, D_mid]
+    не меняется. Возвращает int-массив [n_chunks] (первая позиция каждого).
+    """
+    is_b = np.isin(tokens, np.fromiter(boundary, dtype=tokens.dtype,
+                                      count=len(boundary)))
+    # конец чанка - после разделителя: следующий байт начинает новый чанк
+    ends = np.flatnonzero(is_b) + 1
+    ends = ends[ends < len(tokens)]
+    if len(ends) > n_chunks - 1:
+        ends = ends[:n_chunks - 1]
+    starts = np.concatenate([[0], ends]).astype(np.int64)
+    # границ меньше, чем чанков: делим самый длинный сегмент пополам,
+    # пока не заполним ровно n_chunks (статический буфер [B, n_chunks, D_mid])
+    while len(starts) < n_chunks:
+        ends_full = np.concatenate([starts[1:], [len(tokens)]])
+        lens = ends_full - starts
+        j = int(np.argmax(lens))
+        if lens[j] < 2:
+            break
+        starts = np.sort(np.concatenate([starts, [starts[j] + lens[j] // 2]]))
+    return starts
+
+
+def _segment_bounds(starts, T):
+    """(starts, ends) для сегментов; конец последнего - T."""
+    return starts, np.concatenate([starts[1:], [T]])
+
+
+def _segment_mean(x, starts):
+    """Среднее x[start:end] по каждому сегменту -> [n_chunks, C]."""
+    T = x.shape[0]
+    starts, ends = _segment_bounds(starts, T)
+    out = np.empty((len(starts), x.shape[1]), dtype=x.dtype)
+    for j, (s, e) in enumerate(zip(starts, ends)):
+        out[j] = x[s:e].mean(axis=0)
+    return out
+
+
+def _segment_repeat(h, starts, T):
+    """h[j] размноженный на весь сегмент j -> [T, C] (причинно: только назад)."""
+    starts, ends = _segment_bounds(starts, T)
+    out = np.empty((T, h.shape[1]), dtype=h.dtype)
+    for j, (s, e) in enumerate(zip(starts, ends)):
+        out[s:e] = h[j]
+    return out
+
+
 def _causal_depthwise_conv(x, w, b):
     """out[t] = b + sum_i w[i] * x[t-i] (i < k); x [T, C_in], w [k, C_out]."""
     T, c_in = x.shape
@@ -50,10 +103,16 @@ def _causal_depthwise_conv(x, w, b):
 class Hourglass:
     """numpy-референс Hourglass-пирамиды 256 -> 64 -> 256."""
 
-    def __init__(self, dim_byte=32, dim_mid=16, trunk_layers=2, seed=0):
+    def __init__(self, dim_byte=32, dim_mid=16, trunk_layers=2, seed=0,
+                 chunking="fixed"):
+        """chunking: 'fixed' - h_byte[::P] (P=4); 'spacebyte' - сегментные пулы
+        по детерминированной маске разделителей (см. chunk_starts)."""
         self.dim_byte = int(dim_byte)
         self.dim_mid = int(dim_mid)
         self.trunk_layers = int(trunk_layers)
+        if chunking not in ("fixed", "spacebyte"):
+            raise ValueError(f"chunking: {chunking!r} (ожидается fixed|spacebyte)")
+        self.chunking = chunking
         if self.dim_byte <= 0 or self.dim_mid <= 0 or self.trunk_layers < 0:
             raise ValueError(
                 f"dims: нужны dim_byte>0, dim_mid>0, trunk_layers>=0; есть "
@@ -103,19 +162,36 @@ class Hourglass:
             ys[t] = h
         return x + ys @ p["out_w"]
 
-    def forward(self, x, return_stages=False):
-        """x [L, dim_byte] -> logits [L, 256]; return_stages=True -> dict этапов."""
+    def forward(self, x, tokens=None, return_stages=False):
+        """x [L, dim_byte] -> logits [L, 256]; return_stages=True -> dict этапов.
+
+        tokens [L] - байтовые коды окна; обязательны при chunking='spacebyte'.
+        """
         x = np.asarray(x, dtype=np.float64)
         if x.shape != (L, self.dim_byte):
             raise ValueError(f"x: нужен [{L}, {self.dim_byte}], есть {x.shape}")
 
         h_byte = _causal_depthwise_conv(x, self.conv_byte_w, self.conv_byte_b)
-        h_mid = h_byte[::P] @ self.down_w + self.down_b
-        h_trunk = h_mid
-        for p in self.trunk:
-            h_trunk = self._trunk_block(h_trunk, p)
-        up = np.repeat(h_trunk, P, axis=0) @ self.up_w + self.up_b
-        up = up + self.phase[np.arange(L) % P]
+        if self.chunking == "spacebyte":
+            if tokens is None:
+                raise ValueError("spacebyte: нужен tokens (байтовые коды окна)")
+            starts = chunk_starts(np.asarray(tokens), L // P)
+            h_mid = _segment_mean(h_byte, starts) @ self.down_w + self.down_b
+            h_trunk = h_mid
+            for p in self.trunk:
+                h_trunk = self._trunk_block(h_trunk, p)
+            # сводка чанка j отдаётся только чанку j+1: среднее по чанку
+            # включает его конец, поэтому без сдвига утекло бы будущее
+            h_shift = np.concatenate([np.zeros_like(h_trunk[:1]), h_trunk[:-1]])
+            up = _segment_repeat(h_shift, starts, L) @ self.up_w + self.up_b
+            up = up + self.phase[np.arange(L) % P]
+        else:
+            h_mid = h_byte[::P] @ self.down_w + self.down_b
+            h_trunk = h_mid
+            for p in self.trunk:
+                h_trunk = self._trunk_block(h_trunk, p)
+            up = np.repeat(h_trunk, P, axis=0) @ self.up_w + self.up_b
+            up = up + self.phase[np.arange(L) % P]
         h_up = _causal_depthwise_conv(up, self.intra_w, self.intra_b) + h_byte
         logits = _rmsnorm(h_up, self.head_gain) @ self.head_w + self.head_b
         if return_stages:

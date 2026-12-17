@@ -84,6 +84,7 @@ class Runner:
                                kd_lr=args.kd_lr, loop_steps=args.loop_steps,
                                hnet=args.hnet, ratio_lambda=args.ratio_lambda,
                                hnet_init_mix=args.init_mix,
+                               context_mode=args.context_mode,
                                cartridge=cartridge)
         self.owm_delta = []
         self.owm_consolidated = 0
@@ -98,6 +99,8 @@ class Runner:
     def _ctx(self, window):
         """Тот же forward-путь, что и в обучении (петля + H-Net), без обновлений."""
         us = self.us
+        # байты окна: нужны стеку при context_mode='hourglass' (SpaceByte-маска)
+        us._window = np.frombuffer(bytes(window), dtype=np.uint8)
         prefix_bits, _, _ = us._encode_prefixes(window)
         m_in = us._project_sequence(prefix_bits)
         out = us._loop_forward(m_in)
@@ -335,6 +338,8 @@ def main(argv=None):
     p.add_argument("--max-prebuffer", type=int, default=16,
                    help="макс. байт префикса картриджа в окне")
     p.add_argument("--config", choices=("backbone", "full"), default="full")
+    p.add_argument("--context-mode", choices=("mamba", "hourglass"), default="mamba",
+                   help="контекстный модуль стека: Mamba или Hourglass/SpaceByte")
     p.add_argument("--loop-steps", type=int, default=1,
                    help="итераций петли по MambaStack (>=1)")
     p.add_argument("--hnet", action="store_true",

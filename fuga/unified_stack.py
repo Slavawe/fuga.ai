@@ -85,6 +85,8 @@ class UnifiedStack:
             raise ValueError("UnifiedStack: нужен backend='cuda', "
                              "context_mode='mamba'|'hourglass'")
         self.context_mode = context_mode
+        # байты текущего окна (SpaceByte-маска в hourglass; None - ещё не задано)
+        self._window = None
         self.dim = dim
         self.L = L
         self.stack_lr = stack_lr
@@ -151,7 +153,8 @@ class UnifiedStack:
             # Пирамида 256 -> 64 -> 256: Db = dim байтового входа, Dm - середина.
             self.stack = HourglassStack(
                 self.lib, self.stack_offset, L=L, dim_byte=dim,
-                dim_mid=max(dim // 2, 4), layers=layers, seed=seed)
+                dim_mid=max(dim // 2, 4), layers=layers, seed=seed,
+                chunking="spacebyte")
             self.stack_len = self.stack.end - self.stack_offset
         else:
             self.stack = MambaStack(self.lib, self.stack_offset, dim=dim, layers=layers,
@@ -325,9 +328,12 @@ class UnifiedStack:
         return (dy - y * np.mean(y * dy, axis=1, keepdims=True)) / rms
 
     def _stack_forward(self, h):
-        """h [L, dim] -> выход MambaStack [L, dim] (единственная точка ABI)."""
-        out = self.stack.forward(
-            array.array("f", np.asarray(h, dtype=np.float32).tobytes()))
+        """h [L, dim] -> выход стека [L, dim] (единственная точка ABI)."""
+        x = array.array("f", np.asarray(h, dtype=np.float32).tobytes())
+        if self.context_mode == "hourglass":
+            out = self.stack.forward(x, tokens=self._window)
+        else:
+            out = self.stack.forward(x)
         return np.frombuffer(out, dtype=np.float32).reshape(self.L, self.dim)
 
     def _stack_backward(self, d):
@@ -529,6 +535,8 @@ class UnifiedStack:
             raise ValueError(f"step: окно {len(window)} != L={self.L}")
         dim, L = self.dim, self.L
         ws, lib = self.ws, self.lib
+        # байты окна: нужны стеку при context_mode='hourglass' (SpaceByte-маска)
+        self._window = np.frombuffer(bytes(window), dtype=np.uint8)
 
         # 1) VSA
         prefix_bits, vsa_nnz, _ = self._encode_prefixes(window)
@@ -913,6 +921,7 @@ class UnifiedStack:
     def probe(self):
         """Детерминированный forward-пробник для сверки save->load (без обучения)."""
         window = bytes(((i * 37 + 11) & 0xFF) for i in range(self.L))
+        self._window = np.frombuffer(window, dtype=np.uint8)
         prefix_bits, _, _ = self._encode_prefixes(window)
         m_in = self._project_sequence(prefix_bits)
         out = self._loop_forward(m_in)

@@ -118,6 +118,68 @@ __global__ void hg_downsample_bwd(const float *dA, float *d_hb, int M, int C, in
     atomicAdd(&d_hb[(P * j) * C + c], dA[idx]);
 }
 
+// --- SpaceByte: чанки по детерминированной маске разделителей -------------
+// starts[j] - первая позиция чанка j ([M] int, starts[0]=0, хвост - до L).
+// Сводка чанка j: среднее по позициям чанка; при отдаче сдвигается на j+1
+// (среднее включает конец чанка, без сдвига утекло бы будущее - как в
+// MegaByte: байт t предсказывается сводками строго до своего чанка).
+
+// hm[j] = mean(hb[starts[j]:starts[j+1]]).
+__global__ void hg_seg_mean(const float *x, const int *starts, float *out,
+                            int M, int T, int C) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= M * C) return;
+    int j = idx / C, c = idx % C;
+    int s = starts[j], e = j + 1 < M ? starts[j + 1] : T;
+    float acc = 0.0f;
+    for (int t = s; t < e; ++t) acc += x[t * C + c];
+    out[idx] = acc / (float)(e - s);
+}
+
+// d_x[t] += d_out[j] / len_j для t в чанке j.
+__global__ void hg_seg_mean_bwd(const float *d_out, const int *starts, float *dx,
+                                int M, int T, int C) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= M * C) return;
+    int j = idx / C, c = idx % C;
+    int s = starts[j], e = j + 1 < M ? starts[j + 1] : T;
+    float d = d_out[idx] / (float)(e - s);
+    for (int t = s; t < e; ++t) atomicAdd(&dx[t * C + c], d);
+}
+
+// up[t] = tmp[chunk(t) - 1] + phase[t%P], chunk(0)=0 -> нулевая сводка.
+__global__ void hg_seg_repeat_phase(const float *tmp, const int *starts,
+                                    const float *phase, float *up, int M, int L,
+                                    int C, int P) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= L * C) return;
+    int t = idx / C, c = idx % C;
+    // j - чанк t: последний starts[j] <= t (starts отсортированы)
+    int lo = 0, hi = M - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (starts[mid] <= t) lo = mid; else hi = mid - 1;
+    }
+    float ctx = lo > 0 ? tmp[(lo - 1) * C + c] : 0.0f;
+    up[idx] = ctx + phase[(t % P) * C + c];
+}
+
+// d_tmp[j] += Σ_{t в чанке j+1} d_up[t]; d_phase[t%P] += d_up[t].
+__global__ void hg_seg_repeat_phase_bwd(const float *d_up, const int *starts,
+                                        float *d_tmp, float *d_phase, int M, int L,
+                                        int C, int P) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= L * C) return;
+    int t = idx / C, c = idx % C;
+    int lo = 0, hi = M - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (starts[mid] <= t) lo = mid; else hi = mid - 1;
+    }
+    if (lo > 0) atomicAdd(&d_tmp[(lo - 1) * C + c], d_up[idx]);
+    atomicAdd(&d_phase[(t % P) * C + c], d_up[idx]);
+}
+
 // up[t] = tmp[t/P] + phase[t%P].
 __global__ void hg_repeat_phase(const float *tmp, const float *phase, float *up,
                                 int L, int C, int P) {
@@ -305,9 +367,9 @@ static bool hg_check_args(int64_t x_off, int64_t p_off, int64_t ws_off, int64_t 
            extra_off + L * Db * 4 <= arena_bytes;
 }
 
-int fuga_cuda_hourglass_forward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
-                                     int64_t L, int64_t Db, int64_t Dm,
-                                     int64_t layers, int64_t out_off) {
+static int hg_forward_impl(int64_t x_off, int64_t p_off, int64_t ws_off,
+                           int64_t L, int64_t Db, int64_t Dm,
+                           int64_t layers, int64_t out_off, const int *starts_arena) {
     if (!hg_check_args(x_off, p_off, ws_off, L, Db, Dm, layers, out_off)) {
         return FUGA_CUDA_BAD_ARG;
     }
@@ -343,7 +405,12 @@ int fuga_cuda_hourglass_forward_arena(int64_t x_off, int64_t p_off, int64_t ws_o
     float *z_scratch = wsb + M * Dml;  // forward: выход out_w GEMM
 
     hg_conv_fwd<<<nb, thr>>>(x, conv_b_w, conv_b_b, hb, Ll, Dbl, P);
-    hg_downsample<<<(M * Dbl + thr - 1) / thr, thr>>>(hb, hm0, M, Dbl, P);
+    if (starts_arena) {
+        hg_seg_mean<<<(M * Dbl + thr - 1) / thr, thr>>>(hb, starts_arena, hm0,
+                                                       M, Ll, Dbl);
+    } else {
+        hg_downsample<<<(M * Dbl + thr - 1) / thr, thr>>>(hb, hm0, M, Dbl, P);
+    }
     hg_gemm_bias<<<nm, thr>>>(hm0, down_w, down_b, hm, M, Dbl, Dml);
 
     for (int li = 0; li < layers; ++li) {
@@ -377,16 +444,38 @@ int fuga_cuda_hourglass_forward_arena(int64_t x_off, int64_t p_off, int64_t ws_o
 
     float *tmp = wsb + 5 * M * Dml;  // backward: d_tmp [M·Db]
     hg_gemm_bias<<<(M * Dbl + thr - 1) / thr, thr>>>(hm, up_w, up_b, tmp, M, Dml, Dbl);
-    hg_repeat_phase<<<nb, thr>>>(tmp, phase, up, Ll, Dbl, P);
+    if (starts_arena) {
+        hg_seg_repeat_phase<<<nb, thr>>>(tmp, starts_arena, phase, up, M, Ll, Dbl, P);
+    } else {
+        hg_repeat_phase<<<nb, thr>>>(tmp, phase, up, Ll, Dbl, P);
+    }
     hg_conv_fwd<<<nb, thr>>>(up, intra_w, intra_b, out, Ll, Dbl, P);
     hg_add<<<nb, thr>>>(out, hb, Ll * Dbl);
     return cudaGetLastError() == cudaSuccess ? FUGA_CUDA_OK : FUGA_CUDA_CUDA_ERR;
 }
 
-int fuga_cuda_hourglass_backward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
-                                      int64_t dy_off, int64_t dp_off, int64_t dx_off,
-                                      int64_t L, int64_t Db, int64_t Dm,
-                                      int64_t layers) {
+int fuga_cuda_hourglass_forward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
+                                     int64_t L, int64_t Db, int64_t Dm,
+                                     int64_t layers, int64_t out_off) {
+    return hg_forward_impl(x_off, p_off, ws_off, L, Db, Dm, layers, out_off, nullptr);
+}
+
+// SpaceByte: starts [M] int32 лежит в арене по starts_off (M = L/4 чанков).
+int fuga_cuda_hourglass_forward_spacebyte_arena(int64_t x_off, int64_t p_off,
+                                               int64_t ws_off, int64_t starts_off,
+                                               int64_t L, int64_t Db, int64_t Dm,
+                                               int64_t layers, int64_t out_off) {
+    if (starts_off < 0 || starts_off + (L / 4) * 4 > fuga_cuda_arena_bytes()) {
+        return FUGA_CUDA_BAD_ARG;
+    }
+    const int *starts = (const int *)(fuga_cuda_arena_ptr() + starts_off / 4);
+    return hg_forward_impl(x_off, p_off, ws_off, L, Db, Dm, layers, out_off, starts);
+}
+
+static int hg_backward_impl(int64_t x_off, int64_t p_off, int64_t ws_off,
+                            int64_t dy_off, int64_t dp_off, int64_t dx_off,
+                            int64_t L, int64_t Db, int64_t Dm,
+                            int64_t layers, const int *starts_arena) {
     if (!hg_check_args(x_off, p_off, ws_off, L, Db, Dm, layers, dy_off)) {
         return FUGA_CUDA_BAD_ARG;
     }
@@ -448,7 +537,12 @@ int fuga_cuda_hourglass_backward_arena(int64_t x_off, int64_t p_off, int64_t ws_
     cudaMemcpy(d_hb, dy, (size_t)Ll * Dbl * 4, cudaMemcpyDeviceToDevice);
 
     // 2) up = repeat_phase(tmp, phase)
-    hg_repeat_phase_bwd<<<nb, thr>>>(d_up, d_tmp, d_phase, Ll, Dbl, P);
+    if (starts_arena) {
+        hg_seg_repeat_phase_bwd<<<nb, thr>>>(d_up, starts_arena, d_tmp, d_phase,
+                                             M, Ll, Dbl, P);
+    } else {
+        hg_repeat_phase_bwd<<<nb, thr>>>(d_up, d_tmp, d_phase, Ll, Dbl, P);
+    }
 
     // 3) tmp = hm·up_w + up_b
     hg_gemm_dA<<<nm, thr>>>(d_tmp, up_w, d_hm, M, Dml, Dbl);
@@ -509,10 +603,37 @@ int fuga_cuda_hourglass_backward_arena(int64_t x_off, int64_t p_off, int64_t ws_
     hg_gemm_dA<<<(M * Dbl + thr - 1) / thr, thr>>>(d_hm, down_w, d_tmp, M, Dbl, Dml);
     hg_gemm_dB<<<(M * Dbl + thr - 1) / thr, thr>>>(hm0, d_hm, d_down_w,
                                                   d_down_w + Dbl * Dml, M, Dbl, Dml);
-    // 6) hm0 = hb[::4]
-    hg_downsample_bwd<<<(M * Dbl + thr - 1) / thr, thr>>>(d_tmp, d_hb, M, Dbl, P);
+    // 6) hm0 = hb[::4] (или сегментное среднее)
+    if (starts_arena) {
+        hg_seg_mean_bwd<<<(M * Dbl + thr - 1) / thr, thr>>>(d_tmp, starts_arena, d_hb,
+                                                           M, Ll, Dbl);
+    } else {
+        hg_downsample_bwd<<<(M * Dbl + thr - 1) / thr, thr>>>(d_tmp, d_hb, M, Dbl, P);
+    }
     // 7) hb = conv(x)
     hg_conv_bwd<<<nb, thr>>>(d_hb, x, conv_b_w, dx, d_conv_b_w, d_conv_b_w + 4 * Dbl,
                             Ll, Dbl, P);
     return cudaGetLastError() == cudaSuccess ? FUGA_CUDA_OK : FUGA_CUDA_CUDA_ERR;
+}
+
+int fuga_cuda_hourglass_backward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
+                                      int64_t dy_off, int64_t dp_off, int64_t dx_off,
+                                      int64_t L, int64_t Db, int64_t Dm,
+                                      int64_t layers) {
+    return hg_backward_impl(x_off, p_off, ws_off, dy_off, dp_off, dx_off,
+                            L, Db, Dm, layers, nullptr);
+}
+
+int fuga_cuda_hourglass_backward_spacebyte_arena(int64_t x_off, int64_t p_off,
+                                                int64_t ws_off, int64_t starts_off,
+                                                int64_t dy_off, int64_t dp_off,
+                                                int64_t dx_off, int64_t L,
+                                                int64_t Db, int64_t Dm,
+                                                int64_t layers) {
+    if (starts_off < 0 || starts_off + (L / 4) * 4 > fuga_cuda_arena_bytes()) {
+        return FUGA_CUDA_BAD_ARG;
+    }
+    const int *starts = (const int *)(fuga_cuda_arena_ptr() + starts_off / 4);
+    return hg_backward_impl(x_off, p_off, ws_off, dy_off, dp_off, dx_off,
+                            L, Db, Dm, layers, starts);
 }
