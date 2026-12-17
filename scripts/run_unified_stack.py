@@ -247,7 +247,11 @@ def run(args):
                       "из step(), hc_step не принимает lr из step()")
         emit(log, "step  eval_bpb  eval_std  ms/step  alloc_calls  vram_mib  cart")
 
-        points = sorted(p for p in {0, 50, 100, args.steps} if p <= args.steps)
+        # --eval-every вставляет eval каждые N шагов; 0 - только {0,50,100,конец}
+        points = {0, 50, 100, args.steps}
+        if args.eval_every > 0:
+            points.update(range(0, args.steps + 1, args.eval_every))
+        points = sorted(p for p in points if p <= args.steps)
         interval_time, interval_steps = 0.0, 0
         for i in range(args.steps + 1):
             if i in points:
@@ -270,6 +274,11 @@ def run(args):
             runner.step(w, t, pos)
             interval_time += time.perf_counter() - t0
             interval_steps += 1
+            if (args.ckpt_every > 0 and args.checkpoint
+                    and runner.us.step_count % args.ckpt_every == 0):
+                path = f"{args.checkpoint}.step{runner.us.step_count}"
+                runner.us.save_checkpoint(path)
+                emit(log, f"checkpoint: {path}")
 
         if runner.full:
             owm = runner.owm_delta
@@ -338,6 +347,10 @@ def main(argv=None):
     p.add_argument("--log", default=None)
     p.add_argument("--checkpoint", default=None,
                    help="сохранить чекпойнт UnifiedStack в этот путь после прогона")
+    p.add_argument("--ckpt-every", type=int, default=0,
+                   help="периодический чекпойнт каждые N шагов (<path>.stepN); 0 - выкл")
+    p.add_argument("--eval-every", type=int, default=0,
+                   help="eval каждые N шагов; 0 - только {0,50,100,конец}")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
     if args.steps > 150:
