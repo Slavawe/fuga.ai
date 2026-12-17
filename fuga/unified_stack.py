@@ -36,6 +36,7 @@ import os
 import numpy as np
 
 from fuga.hnet_chunker import INIT_MIX, HNetChunker
+from fuga.hourglass_stack import HourglassStack
 from fuga.jepa_world import JepaWorldModule
 from fuga.mamba_stack import MambaStack
 from fuga.workspace import DIM, SDR_DIM, SDR_WORDS, FugaWorkspace, _CUDA_ARENA_BYTES
@@ -80,8 +81,10 @@ class UnifiedStack:
                  kd_lr=1e-3, kd_cache=None, loop_steps=1, loop_lr=1e-2,
                  hnet=False, hnet_lr=1e-3, ratio_lambda=0.2,
                  hnet_init_mix=INIT_MIX, cartridge=None):
-        if not (backend == "cuda" and context_mode == "mamba"):
-            raise ValueError("UnifiedStack: нужен backend='cuda', context_mode='mamba'")
+        if not (backend == "cuda" and context_mode in ("mamba", "hourglass")):
+            raise ValueError("UnifiedStack: нужен backend='cuda', "
+                             "context_mode='mamba'|'hourglass'")
+        self.context_mode = context_mode
         self.dim = dim
         self.L = L
         self.stack_lr = stack_lr
@@ -144,12 +147,20 @@ class UnifiedStack:
         self.jepa = JepaWorldModule(self.ws)
         # стек - сразу за раскладкой воркспейса в той же арене
         self.stack_offset = _align256(self.ws._cuda_layout_bytes)
-        self.stack = MambaStack(self.lib, self.stack_offset, dim=dim, layers=layers,
-                                L=L, di=dim, seed=seed)
-        self.stack_len = self.stack.end - self.stack_offset
-        if self.stack.end > _CUDA_ARENA_BYTES:
-            raise RuntimeError(f"MambaStack не влезает в арену: {self.stack.end} > "
-                               f"{_CUDA_ARENA_BYTES}")
+        if context_mode == "hourglass":
+            # Пирамида 256 -> 64 -> 256: Db = dim байтового входа, Dm - середина.
+            self.stack = HourglassStack(
+                self.lib, self.stack_offset, L=L, dim_byte=dim,
+                dim_mid=max(dim // 2, 4), layers=layers, seed=seed)
+            self.stack_len = self.stack.end - self.stack_offset
+        else:
+            self.stack = MambaStack(self.lib, self.stack_offset, dim=dim, layers=layers,
+                                    L=L, di=dim, seed=seed)
+            self.stack_len = self.stack.end - self.stack_offset
+        stack_end = self.stack.end
+        if stack_end > _CUDA_ARENA_BYTES:
+            raise RuntimeError(f"стек ({context_mode}) не влезает в арену: "
+                               f"{stack_end} > {_CUDA_ARENA_BYTES}")
         self.lib.fuga_cuda_step_alloc_calls.restype = ctypes.c_int64
         if self.loop_steps > 1:
             self._init_loop_accumulator()

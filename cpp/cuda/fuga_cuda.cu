@@ -811,6 +811,9 @@ int fuga_cuda_init(int64_t arena_bytes) {
 
 int fuga_cuda_available(void) { return g_ready ? 1 : 0; }
 
+// Арена для других TU (hourglass_block.cu): владелец остаётся здесь.
+float *fuga_cuda_arena_ptr(void) { return g_ready ? g_arena : nullptr; }
+
 int64_t fuga_cuda_step_alloc_calls(void) { return g_step_alloc_calls; }
 
 int fuga_cuda_shutdown(void) {

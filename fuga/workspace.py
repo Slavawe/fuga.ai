@@ -60,9 +60,10 @@ class FugaWorkspace:
         self.dim = dim
         self.top_k = top_k
         # context_mode: "window" - прежний кольцевой контекст (эталон),
-        # "mamba" - непрерывное SSM-состояние, сжатый контекст идёт в hc_step
-        if context_mode not in ("window", "mamba"):
-            raise ValueError(f"context_mode: {context_mode!r} (ожидается window|mamba)")
+        # "mamba" - непрерывное SSM-состояние, сжатый контекст идёт в hc_step,
+        # "hourglass" - пирамида 256 -> 64 -> 256 (UnifiedStack строит свой модуль)
+        if context_mode not in ("window", "mamba", "hourglass"):
+            raise ValueError(f"context_mode: {context_mode!r} (ожидается window|mamba|hourglass)")
         self.context_mode = context_mode
         self._mamba_state = None
         # backend="cuda" с автоматическим откатом на Mojo, если GPU недоступен

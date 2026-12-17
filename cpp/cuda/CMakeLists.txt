@@ -5,7 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_ARCHITECTURES 75)  # GTX 1660 Ti: Turing sm_75
 
-add_library(fuga_cuda SHARED fuga_cuda.cu mamba_scan.cu mamba_scan_backward.cu mamba_scan_sel.cu)
+add_library(fuga_cuda SHARED fuga_cuda.cu mamba_scan.cu mamba_scan_backward.cu mamba_scan_sel.cu
+            hourglass_block.cu)
 target_include_directories(fuga_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 find_library(CUBLAS_LIB cublas REQUIRED)
 find_library(CUDART_LIB cudart REQUIRED)

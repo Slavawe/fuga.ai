@@ -1,0 +1,123 @@
+"""Hourglass / MegaByte-пирамида 256 -> 64 -> 256: numpy-референс.
+
+Вход x [256, dim_byte] - по одной байтовой "скрытой" строке на позицию окна.
+Схема (L=256, P=4):
+
+  Этап 1  h_byte [256, D_byte] = causal_depthwise_conv(x; k=4),
+          h_byte[t] зависит только от x[t-3..t].
+  Этап 2  h_mid [64, D_mid] = h_byte[4j] @ W_down + b_down, j=0..63 -
+          свёртка каждых 4 позиций в один вектор (stride P),
+          h_mid[j] зависит только от x[<=4j].
+  Этап 2b trunk [64, D_mid] - trunk_layers причинных блоков
+          RMSNorm -> gated depthwise conv (k=4) -> диагональный SSM-скан
+          h_t = a*h_{t-1} + (1-a)*u_t -> out_proj, residual.
+  Этап 3  h_up [256, D_byte] = intra_causal_conv(
+              repeat(h_mid, P) @ W_up + b_up + phase[t % P]) + h_byte -
+          фазовая добавка p=0..3 и внутричетвёрочная свёртка k=4 строго
+          причинны, поэтому h_up[t] зависит только от x[<=t].
+  Выход   logits [256, 256] = RMSNorm(h_up) @ W_head + b_head.
+
+Все параметры - np.float64-массивы, инициализированные от
+np.random.default_rng(seed): два экземпляра с одним seed идентичны.
+
+Ограничение: это CPU-референс для проверки форм, причинности и
+детерминизма. CUDA-арены здесь нет, MambaStack не используется: ствол на
+длине 64 заменён минимальным причинным gated-conv + диагональным SSM.
+Интеграция hourglass-режима в UnifiedStack (арена, backward, AdamW) -
+отдельная задача.
+"""
+import numpy as np
+
+L = 256  # длина окна
+P = 4    # сжатие 256 -> 64
+
+
+def _rmsnorm(x, gain, eps=1e-6):
+    return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps) * gain
+
+
+def _causal_depthwise_conv(x, w, b):
+    """out[t] = b + sum_i w[i] * x[t-i] (i < k); x [T, C_in], w [k, C_out]."""
+    T, c_in = x.shape
+    k, C = w.shape
+    xp = np.concatenate([np.zeros((k - 1, c_in), dtype=x.dtype), x], axis=0)
+    out = np.broadcast_to(b, (T, C)).copy()
+    for i in range(k):
+        out += w[i] * xp[k - 1 - i:k - 1 - i + T]
+    return out
+
+
+class Hourglass:
+    """numpy-референс Hourglass-пирамиды 256 -> 64 -> 256."""
+
+    def __init__(self, dim_byte=32, dim_mid=16, trunk_layers=2, seed=0):
+        self.dim_byte = int(dim_byte)
+        self.dim_mid = int(dim_mid)
+        self.trunk_layers = int(trunk_layers)
+        if self.dim_byte <= 0 or self.dim_mid <= 0 or self.trunk_layers < 0:
+            raise ValueError(
+                f"dims: нужны dim_byte>0, dim_mid>0, trunk_layers>=0; есть "
+                f"{dim_byte}, {dim_mid}, {trunk_layers}")
+        rng = np.random.default_rng(seed)
+
+        def param(*shape, scale):
+            return (rng.standard_normal(shape) * scale).astype(np.float64)
+
+        db, dm = self.dim_byte, self.dim_mid
+        self.conv_byte_w = param(P, db, scale=0.5)
+        self.conv_byte_b = np.zeros(db)
+        self.down_w = param(db, dm, scale=1.0 / np.sqrt(db))
+        self.down_b = np.zeros(dm)
+        self.phase = param(P, db, scale=0.02)
+        self.up_w = param(dm, db, scale=1.0 / np.sqrt(dm))
+        self.up_b = np.zeros(db)
+        self.intra_w = param(P, db, scale=0.5)
+        self.intra_b = np.zeros(db)
+        self.head_gain = np.ones(db)
+        self.head_w = param(db, 256, scale=1.0 / np.sqrt(db))
+        self.head_b = np.zeros(256)
+        self.trunk = []
+        for _ in range(self.trunk_layers):
+            self.trunk.append({
+                "norm": np.ones(dm),
+                "conv_w": param(P, dm, scale=0.5),
+                "conv_b": np.zeros(dm),
+                "gate_w": param(P, dm, scale=0.5),
+                "gate_b": np.zeros(dm),
+                # sigmoid(3) ~ 0.95: медленное затухание состояния на 64 шагах
+                "a_logit": 3.0 + 0.1 * rng.standard_normal(dm),
+                "out_w": param(dm, dm, scale=1.0 / np.sqrt(dm)),
+            })
+
+    def _trunk_block(self, x, p):
+        """Причинный блок на длине 64: norm -> gated conv -> SSM-скан -> residual."""
+        v = _rmsnorm(x, p["norm"])
+        u = _causal_depthwise_conv(v, p["conv_w"], p["conv_b"])
+        gate = _causal_depthwise_conv(v, p["gate_w"], p["gate_b"])
+        u = u * (1.0 / (1.0 + np.exp(-gate)))
+        a = 1.0 / (1.0 + np.exp(-p["a_logit"]))
+        h = np.zeros_like(u[0])
+        ys = np.empty_like(u)
+        for t in range(u.shape[0]):
+            h = a * h + (1.0 - a) * u[t]
+            ys[t] = h
+        return x + ys @ p["out_w"]
+
+    def forward(self, x, return_stages=False):
+        """x [L, dim_byte] -> logits [L, 256]; return_stages=True -> dict этапов."""
+        x = np.asarray(x, dtype=np.float64)
+        if x.shape != (L, self.dim_byte):
+            raise ValueError(f"x: нужен [{L}, {self.dim_byte}], есть {x.shape}")
+
+        h_byte = _causal_depthwise_conv(x, self.conv_byte_w, self.conv_byte_b)
+        h_mid = h_byte[::P] @ self.down_w + self.down_b
+        h_trunk = h_mid
+        for p in self.trunk:
+            h_trunk = self._trunk_block(h_trunk, p)
+        up = np.repeat(h_trunk, P, axis=0) @ self.up_w + self.up_b
+        up = up + self.phase[np.arange(L) % P]
+        h_up = _causal_depthwise_conv(up, self.intra_w, self.intra_b) + h_byte
+        logits = _rmsnorm(h_up, self.head_gain) @ self.head_w + self.head_b
+        if return_stages:
+            return {"h_byte": h_byte, "h_mid": h_mid, "h_up": h_up, "logits": logits}
+        return logits

@@ -147,6 +147,28 @@ int fuga_cuda_grad_scale_arena(int64_t x_off, int64_t n, int64_t scale_off);
 /* Число выделений памяти, сделанных ветками шагов (0 = в шагах нет malloc). */
 int64_t fuga_cuda_step_alloc_calls(void);
 
+/* Hourglass/MegaByte-контекст 256 -> 64 -> 256 в арене (hourglass_block.cu).
+ *
+ * p/dp: conv_b_w[4Db] | conv_b_b[Db] | down_w[Db·Dm] | down_b[Dm] | phase[4Db] |
+ *       up_w[Dm·Db] | up_b[Db] | intra_w[4Db] | intra_b[Db] | на слой:
+ *       norm[Dm] | conv_w[4Dm] | conv_b[Dm] | gate_w[4Dm] | gate_b[Dm] |
+ *       a_logit[Dm] | out_w[Dm·Dm]
+ * ws:   чекпойнты forward (forward пишет, backward читает); размер - ws_floats.
+ * out:  [L, Db] = intra_conv(up) + hb (без головы).
+ * forward и backward - отдельные вызовы (между ними голова считает loss).
+ */
+int64_t fuga_cuda_hourglass_p_floats(int64_t Db, int64_t Dm, int64_t layers);
+int64_t fuga_cuda_hourglass_ws_floats(int64_t L, int64_t Db, int64_t Dm, int64_t layers);
+int64_t fuga_cuda_hourglass_layer_off(int64_t Db, int64_t Dm, int64_t li);
+int fuga_cuda_hourglass_forward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
+                                     int64_t L, int64_t Db, int64_t Dm,
+                                     int64_t layers, int64_t out_off);
+/* dx обнуляется внутри; dp - накопленные градиенты (обнуляются внутри). */
+int fuga_cuda_hourglass_backward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
+                                      int64_t dy_off, int64_t dp_off, int64_t dx_off,
+                                      int64_t L, int64_t Db, int64_t Dm,
+                                      int64_t layers);
+
 #ifdef __cplusplus
 }
 #endif
