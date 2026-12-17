@@ -34,12 +34,41 @@ PY_BIN = sys.executable
 LABELS = ("провал", "плохо", "хорошо", "отлично", "супер")
 
 
-def _run(cmd, timeout=120):
+def _limits():
+    """rlimits для недоверенного кода: без гигантских файлов, RAM и CPU.
+
+    RLIMIT_NPROC сознательно не ставится: он UID-wide и зависит от числа
+    чужих процессов машины (недетерминированное поведение). Fork-бомба
+    ограничивается RLIMIT_CPU + убийством всей группы процессов.
+    """
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (4 * 2**30, 4 * 2**30))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 2**20, 64 * 2**20))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+    resource.setrlimit(resource.RLIMIT_CPU, (120, 120))
+
+
+def _run(cmd, timeout=120, cwd=None):
+    """subprocess в отдельной сессии; по таймауту убивается вся группа."""
+    import signal
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, (r.stdout + r.stderr).strip()
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, cwd=cwd, start_new_session=True,
+                             preexec_fn=_limits)
+    except OSError as exc:
         return -1, str(exc)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, (out + err).strip()
+    except subprocess.TimeoutExpired:
+        return -1, f"timeout {timeout}s (killpg)"
+    finally:
+        # лидер мог выйти раньше внуков - группа всё равно добивается
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.communicate()
 
 
 def _check_py(code: str, tmp: Path) -> tuple[bool, str, bool]:
@@ -82,7 +111,7 @@ def _check_mojo(code: str, tmp: Path) -> tuple[bool, str, bool]:
         return False, "mojo: не установлен", False
     f = tmp / "episode.mojo"
     f.write_text(code)
-    rc, out = _run([MOJO_BIN, "build", str(f)], timeout=300)
+    rc, out = _run([MOJO_BIN, "build", str(f)], timeout=300, cwd=str(tmp))
     # Crashpad-шум окружения не относится к коду; ошибка парсинга - синтаксис
     out = "\n".join(ln for ln in out.splitlines() if "Crashpad" not in ln)
     return rc == 0, out, rc == 0 or "failed to parse" not in out
