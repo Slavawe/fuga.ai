@@ -29,11 +29,26 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from fuga.cartridge_bridge import CartridgeBridge  # noqa: E402
+from fuga.telemetry import (DEFAULT_DB, compare_runs, finish_run,  # noqa: E402
+                            init_run, log_step, log_windows, set_best)
 from fuga.unified_stack import UnifiedStack  # noqa: E402
 
 LN2 = math.log(2.0)
 N_TRAIN_WINDOWS = 256
 N_EVAL_WINDOWS = 24
+
+# класс целевого байта для разреза bpb: пробел/таб - отступы, буквы/цифры/_ -
+# идентификаторы, всё остальное (скобки, операторы, перевод строки) - синтаксис
+_IDENT = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+_INDENT = frozenset(b" \t")
+
+
+def byte_class(b):
+    if b in _INDENT:
+        return "indent"
+    if b in _IDENT:
+        return "ident"
+    return "syntax"
 
 
 def load_corpus(path):
@@ -228,7 +243,8 @@ def run(args):
     data = load_corpus(args.data)
     eval_data = load_corpus(args.eval_data) if args.eval_data else data
     train = make_windows(data, N_TRAIN_WINDOWS, 1024, args.L)
-    eval_windows = make_windows(eval_data, N_EVAL_WINDOWS, len(eval_data) // 2, args.L)
+    eval_windows = make_windows(eval_data, args.eval_windows,
+                                len(eval_data) // 2, args.L)
     cartridge = None
     if args.cartridge:
         cartridge = CartridgeBridge(args.cartridge, min_sim=args.min_sim,
@@ -257,6 +273,13 @@ def run(args):
         points = sorted(p for p in points if p <= args.steps)
         interval_time, interval_steps = 0.0, 0
         best_bpb, best_step = float("inf"), None
+        train_bpb = [None]  # bpb последнего обучающего шага (для телеметрии)
+        tele_db, run_id = None, None
+        if not args.no_db:
+            run_id = args.run_id or time.strftime("%Y%m%d_%H%M%S") + "_" + args.config
+            init_run(tele_db := args.db, run_id, args.context_mode,
+                     vars(args), train_path=args.data, eval_path=args.eval_data)
+            emit(log, f"telemetry: {args.db} run_id={run_id}")
         for i in range(args.steps + 1):
             if i in points:
                 ev, ev_std = runner.eval_bpb(eval_windows)
@@ -269,22 +292,47 @@ def run(args):
                           f"{'-' if vram is None else vram}  {runner.cart_stats()}")
                 # строгий минимум: чекпойнт только когда bpb улучшился,
                 # так что на диске всегда состояние до точки разворота
-                if args.best_checkpoint and ev < best_bpb:
+                improved = args.best_checkpoint and ev < best_bpb
+                if improved:
                     best_bpb, best_step = ev, i
                     runner.us.save_checkpoint(args.best_checkpoint)
                     emit(log, f"best checkpoint: {args.best_checkpoint} "
                               f"step={i} bpb={ev:.4f}")
-                # per-window bpb (те же N_EVAL_WINDOWS окон) для сопряжённых разностей
+                # per-window bpb (те же eval-окна) для сопряжённых разностей
                 for j, wb in enumerate(runner.last_window_bpb):
                     emit(log, f"perwin {i} {j} {wb:.6f}")
+                if tele_db is not None:
+                    cls = {"indent": [], "syntax": [], "ident": []}
+                    for (_, t, _), wb in zip(eval_windows, runner.last_window_bpb):
+                        cls[byte_class(t)].append(wb)
+                    log_step(
+                        tele_db, run_id, i,
+                        train_bpb=train_bpb[0] if train_bpb[0] is not None else None,
+                        val_bpb=ev, val_se=ev_std,
+                        bpb_indent=(sum(cls["indent"]) / len(cls["indent"])
+                                    if cls["indent"] else None),
+                        bpb_syntax=(sum(cls["syntax"]) / len(cls["syntax"])
+                                    if cls["syntax"] else None),
+                        bpb_ident=(sum(cls["ident"]) / len(cls["ident"])
+                                   if cls["ident"] else None),
+                        windows_over_8=sum(1 for b in runner.last_window_bpb if b > 8.0),
+                        pre_norm_max=max(runner.pre_norm_ratios[-1], default=None)
+                        if runner.pre_norm_ratios else None,
+                        step_ms=ms)
+                    log_windows(tele_db, run_id, i, runner.last_window_bpb)
+                    if improved:
+                        set_best(tele_db, run_id, i, ev, args.best_checkpoint)
+                    if args.compare_with and args.compare_step == i:
+                        emit(log, compare_runs(tele_db, run_id, args.compare_with, i))
                 interval_time, interval_steps = 0.0, 0
                 if i == args.steps:
                     break
             w, t, pos = train[i % len(train)]
             t0 = time.perf_counter()
-            runner.step(w, t, pos)
+            m = runner.step(w, t, pos)
             interval_time += time.perf_counter() - t0
             interval_steps += 1
+            train_bpb[0] = m.get("bpb")
             if (args.ckpt_every > 0 and args.checkpoint
                     and runner.us.step_count % args.ckpt_every == 0):
                 path = f"{args.checkpoint}.step{runner.us.step_count}"
@@ -321,6 +369,9 @@ def run(args):
             runner.us.save_checkpoint(args.checkpoint)
             emit(log, f"checkpoint: {args.checkpoint}")
     finally:
+        if tele_db is not None:
+            finish_run(tele_db, run_id, "DONE",
+                       alloc_calls_max=runner.alloc_calls())
         if log is not None:
             log.close()
         if cartridge is not None:
@@ -341,6 +392,8 @@ def main(argv=None):
     p.add_argument("--data", default=os.path.join(ROOT, "data", "train_mix.bin"))
     p.add_argument("--eval-data", default=None,
                    help="корпус для eval-окон (по умолчанию --data)")
+    p.add_argument("--eval-windows", type=int, default=N_EVAL_WINDOWS,
+                   help="число eval-окон (SE ~ 1/sqrt(N)); для линейки val_fixed - 512")
     p.add_argument("--cartridge", default=None,
                    help="путь к .fcart: pre-buffer префикса в обучении и eval")
     p.add_argument("--min-sim", type=int, default=0,
@@ -371,6 +424,16 @@ def main(argv=None):
                    help="eval каждые N шагов; 0 - только {0,50,100,конец}")
     p.add_argument("--max-steps", type=int, default=150,
                    help="жёсткий лимит --steps (бюджет прогона); поднимать сознательно")
+    p.add_argument("--db", default=DEFAULT_DB,
+                   help="SQLite-база телеметрии экспериментов")
+    p.add_argument("--run-id", default=None,
+                   help="имя прогона в базе (по умолчанию timestamp_конфиг)")
+    p.add_argument("--no-db", action="store_true",
+                   help="не писать телеметрию в базу")
+    p.add_argument("--compare-with", default=None,
+                   help="run_id другого прогона: напечатать парное сравнение в --compare-step")
+    p.add_argument("--compare-step", type=int, default=100,
+                   help="шаг для --compare-with (у обоих прогонов должен быть eval на нём)")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
     if args.steps > args.max_steps:
