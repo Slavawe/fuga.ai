@@ -97,10 +97,16 @@ def ast_gate_cpp(code: str) -> tuple[bool, str]:
 
 
 def _limits(max_ram_mb, cpu_s):
-    """preexec_fn для bwrap: жёсткие лимиты ресурсов процесса и детей."""
+    """preexec_fn для bwrap: жёсткие лимиты ресурсов процесса и детей.
+
+    max_ram_mb=None пропускает RLIMIT_AS: ASan резервирует терабайты
+    виртуального адресного пространства и под RLIMIT_AS не стартует -
+    для санитизированных сборок память ограничивается ASAN_OPTIONS.
+    """
     def apply():
-        b = max_ram_mb * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (b, b))
+        if max_ram_mb is not None:
+            b = max_ram_mb * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (b, b))
         resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 1))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         # RLIMIT_NPROC не ставим: лимит считается на пользователя целиком
@@ -154,7 +160,7 @@ class _RssWatcher:
         return False
 
 
-def _bwrap_cmd(cmd: str, tests_dir: str | None):
+def _bwrap_cmd(cmd: str, tests_dir: str | None, env: dict | None = None):
     """bwrap: системные пути read-only, /workspace и /tmp - tmpfs, сеть off.
 
     tests_dir монтируется read-only поверх /workspace/tests ПОСЛЕ --tmpfs
@@ -175,17 +181,21 @@ def _bwrap_cmd(cmd: str, tests_dir: str | None):
         argv += ["--ro-bind", tests_dir, "/workspace/tests"]
     argv += ["--setenv", "PATH", "/venv/bin:/usr/bin:/bin",
              "--setenv", "PYTHONPATH", "/venv/lib/python3.12/site-packages",
-             "--setenv", "HOME", "/tmp",
-             "/bin/sh", "-c", "cd /workspace && tar -xf /dev/stdin && " + cmd]
+             "--setenv", "HOME", "/tmp"]
+    for k, v in (env or {}).items():
+        argv += ["--setenv", k, v]
+    argv += ["/bin/sh", "-c", "cd /workspace && tar -xf /dev/stdin && " + cmd]
     return argv
 
 
 def run_sandbox(files: dict[str, str], cmd: str, test_files: dict[str, str] | None = None,
-                max_ram_mb: int = 1536, timeout_s: float = 15.0) -> SandboxReport:
+                max_ram_mb: int | None = 1536, timeout_s: float = 15.0,
+                env: dict | None = None) -> SandboxReport:
     """Запустить cmd в bwrap с files в /workspace (test_files - read-only).
 
     files и тесты передаются через stdin (tar), tests - через временный
     каталог на хосте, который монтируется read-only и удаляется после.
+    max_ram_mb=None: без RLIMIT_AS (санитайзеры резервируют огромный VA).
     """
     ws = io.BytesIO()
     with tarfile.open(fileobj=ws, mode="w") as tar:
@@ -203,7 +213,7 @@ def run_sandbox(files: dict[str, str], cmd: str, test_files: dict[str, str] | No
                 f.write(content)
             os.chmod(os.path.join(tests_dir, name), 0o444)
         os.chmod(tests_dir, 0o555)
-    argv = _bwrap_cmd(cmd, tests_dir)
+    argv = _bwrap_cmd(cmd, tests_dir, env)
     t0 = time.perf_counter()
     try:
         proc = subprocess.Popen(
@@ -234,7 +244,14 @@ def run_sandbox(files: dict[str, str], cmd: str, test_files: dict[str, str] | No
     low = (out + err).lower()
     if "memoryerror" in low or "cannot allocate memory" in low or "std::bad_alloc" in low:
         return _report("OOM", wall, peak, out, err)
-    if "error:" in err and any(tag in err for tag in ("g++", "gcc", "clang", "nvcc")):
+    # g++ при ошибке компиляции не пишет своё имя: признак - "error:" от
+    # файла с исходником (main.cpp:12:5: error: ...), но не отчёт санитайзера
+    # (UBSan: main.cpp:1:40: runtime error: ...; ASan: ==N==ERROR: ...)
+    build_err = any("error:" in line and "runtime error" not in line
+                    and "Sanitizer" not in line and "sanitizer" not in line
+                    for line in err.splitlines())
+    if build_err and any("." + ext + ":" in err for ext in
+                         ("c", "cc", "cpp", "cu", "h", "hpp", "mojo")):
         return _report("FAIL_BUILD", wall, peak, out, err)
     failed = None
     for line in (out + "\n" + err).splitlines():  # pytest пишет сводку в stdout
@@ -258,12 +275,21 @@ def run_python_task(solution: str, tests: str, max_ram_mb: int = 1536,
 
 def run_cpp_task(solution: str, cmd: str, max_ram_mb: int = 1536,
                  timeout_s: float = 60.0) -> SandboxReport:
-    """C/C++/CUDA: статический аудит -> сборка с санитайзерами -> запуск."""
+    """C/C++/CUDA: статический аудит -> сборка с санитайзерами -> запуск.
+
+    ASan резервирует терабайты виртуального адресного пространства, поэтому
+    вместо RLIMIT_AS память ограничивается ASAN_OPTIONS=hard_rss_limit_mb
+    (реальный RSS), а UB роняет прогон через UBSAN_OPTIONS=halt_on_error.
+    """
     ok, why = ast_gate_cpp(solution)
     if not ok:
         return _report("FAIL_AST", 0, stderr=why)
-    return run_sandbox({"main.cpp": solution}, cmd,
-                       max_ram_mb=max_ram_mb, timeout_s=timeout_s)
+    env = {
+        "ASAN_OPTIONS": f"hard_rss_limit_mb={max_ram_mb}:allocator_may_return_null=1",
+        "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1",
+    }
+    return run_sandbox({"main.cpp": solution}, cmd, max_ram_mb=None,
+                       timeout_s=timeout_s, env=env)
 
 
 _SELFTEST_SOLUTION = "def add(a, b):\n    return a + b\n"

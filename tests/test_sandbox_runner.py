@@ -4,8 +4,8 @@ import os
 
 import pytest
 
-from astral.sandbox_runner import (ast_gate_cpp, ast_gate_python, run_python_task,
-                                  run_sandbox, selftest)
+from astral.sandbox_runner import (ast_gate_cpp, ast_gate_python, run_cpp_task,
+                                  run_python_task, run_sandbox, selftest)
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists("/usr/bin/bwrap"), reason="bubblewrap не установлен")
@@ -93,6 +93,29 @@ def test_network_unreachable():
                       "/venv/bin/python net.py", timeout_s=10.0)
     assert rep["status"] == "FAIL_TEST"
     assert "Network is unreachable" in rep["stderr_tail"]
+
+
+def test_cpp_sanitized_pass():
+    """ASan/UBSan под bwrap: без RLIMIT_AS (ASan резервирует огромный VA)."""
+    rep = run_cpp_task("#include <cstdio>\n"
+                       "int main() { printf(\"ok %d\\n\", 2 + 3); return 0; }\n",
+                       "g++ -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror "
+                       "main.cpp -o prog && ./prog")
+    assert rep["status"] == "PASS", rep
+    assert "ok 5" in rep["stdout_tail"]
+
+
+def test_cpp_sanitizer_catches_ub():
+    rep = run_cpp_task("int main() { int *p = nullptr; return *p; }\n",
+                       "g++ -O1 -g -fsanitize=address,undefined main.cpp -o prog && ./prog")
+    assert rep["status"] == "FAIL_TEST"
+    assert "runtime error" in rep["stderr_tail"] or "SEGV" in rep["stderr_tail"]
+
+
+def test_cpp_build_failure():
+    rep = run_cpp_task("int main() { return not_a_function(); }\n",
+                       "g++ -O1 -g main.cpp -o prog && ./prog")
+    assert rep["status"] == "FAIL_BUILD"
 
 
 def test_selftest():
