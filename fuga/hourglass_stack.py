@@ -36,11 +36,16 @@ class HourglassStack:
         self.dim_mid = int(dim_mid)
         self.layers = int(layers)
         self.seed = int(seed)
-        lib.fuga_cuda_hourglass_forward_arena.argtypes = [ctypes.c_int64] * 7
-        lib.fuga_cuda_hourglass_backward_arena.argtypes = ([ctypes.c_int64] * 7
-                                                          + [ctypes.c_int64] * 2)
-        lib.fuga_cuda_hourglass_forward_spacebyte_arena.argtypes = [ctypes.c_int64] * 8
-        lib.fuga_cuda_hourglass_backward_spacebyte_arena.argtypes = [ctypes.c_int64] * 10
+        # argtypes должен покрывать ВСЕ параметры C-сигнатуры: иначе хвостовой
+        # аргумент (layers/out_off) конвертируется default c_int в 64-битный
+        # слот с мусором в старших битах -> недетерминированный BAD_ARG/циклы
+        lib.fuga_cuda_hourglass_forward_arena.argtypes = [ctypes.c_int64] * 8
+        lib.fuga_cuda_hourglass_backward_arena.argtypes = [ctypes.c_int64] * 10
+        lib.fuga_cuda_hourglass_forward_spacebyte_arena.argtypes = [ctypes.c_int64] * 9
+        lib.fuga_cuda_hourglass_backward_spacebyte_arena.argtypes = [ctypes.c_int64] * 11
+        lib.fuga_cuda_hourglass_p_floats.argtypes = [ctypes.c_int64] * 3
+        lib.fuga_cuda_hourglass_ws_floats.argtypes = [ctypes.c_int64] * 4
+        lib.fuga_cuda_hourglass_layer_off.argtypes = [ctypes.c_int64] * 3
         lib.fuga_cuda_hourglass_p_floats.restype = ctypes.c_int64
         lib.fuga_cuda_hourglass_ws_floats.restype = ctypes.c_int64
         lib.fuga_cuda_hourglass_layer_off.restype = ctypes.c_int64

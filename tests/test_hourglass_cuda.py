@@ -316,3 +316,20 @@ def test_gradients_two_layers(lib):
         num[i] = (loss(pp) - loss(pm)) / (2 * eps)
     np.testing.assert_allclose(grads[sel], num, rtol=2e-2, atol=2e-3,
                                err_msg="градиент out_w слоя 0 (через слой 1)")
+
+
+def test_ctypes_abi_argtypes_match_c(lib):
+    """Регрессия: argtypes обязан покрывать все параметры C-функций.
+
+    Короткий список конвертировал хвостовой аргумент (layers/out_off) как
+    default c_int в 64-битный слот с мусором в старших битах - отсюда
+    недетерминированные rc=-1/rc=-3 в длинных и параллельных прогонах.
+    """
+    _make(lib)
+    assert len(lib.fuga_cuda_hourglass_forward_arena.argtypes) == 8
+    assert len(lib.fuga_cuda_hourglass_backward_arena.argtypes) == 10
+    assert len(lib.fuga_cuda_hourglass_forward_spacebyte_arena.argtypes) == 9
+    assert len(lib.fuga_cuda_hourglass_backward_spacebyte_arena.argtypes) == 11
+    assert len(lib.fuga_cuda_hourglass_p_floats.argtypes) == 3
+    assert len(lib.fuga_cuda_hourglass_ws_floats.argtypes) == 4
+    assert len(lib.fuga_cuda_hourglass_layer_off.argtypes) == 3
