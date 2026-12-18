@@ -253,12 +253,14 @@ def run(args):
 
     log = open(args.log, "a", encoding="utf-8") if args.log else None
     try:
-        emit(log, f"=== config={args.config} steps={args.steps} seed={args.seed} "
+        emit(log, f"=== config={args.config} context_mode={args.context_mode} "
+                  f"steps={args.steps} seed={args.seed} "
                   f"L={args.L} lr_mamba={args.lr_mamba} lr_jepa={args.lr_jepa} "
                   f"lr_kan={args.lr_kan} lambda_cos={args.lambda_cos} "
                   f"loop_steps={args.loop_steps} hnet={args.hnet} "
                   f"ratio_lambda={args.ratio_lambda} init_mix={args.init_mix} "
                   f"data={args.data} eval_data={args.eval_data or args.data} "
+                  f"eval_windows={args.eval_windows} "
                   f"cartridge={args.cartridge or '-'} min_sim={args.min_sim} "
                   f"max_prebuffer={args.max_prebuffer} ===")
         if args.lr_jepa != 0.01 or args.lr_kan != 0.01:
@@ -305,10 +307,14 @@ def run(args):
                     cls = {"indent": [], "syntax": [], "ident": []}
                     for (_, t, _), wb in zip(eval_windows, runner.last_window_bpb):
                         cls[byte_class(t)].append(wb)
+                    # eval_std - разброс bpb по окнам; в базу идёт стандартная
+                    # ошибка среднего (SE = std/sqrt(N))
+                    val_se = (ev_std / math.sqrt(len(eval_windows))
+                              if len(eval_windows) > 1 else 0.0)
                     log_step(
                         tele_db, run_id, i,
                         train_bpb=train_bpb[0] if train_bpb[0] is not None else None,
-                        val_bpb=ev, val_se=ev_std,
+                        val_bpb=ev, val_se=val_se,
                         bpb_indent=(sum(cls["indent"]) / len(cls["indent"])
                                     if cls["indent"] else None),
                         bpb_syntax=(sum(cls["syntax"]) / len(cls["syntax"])
