@@ -256,6 +256,7 @@ def run(args):
             points.update(range(0, args.steps + 1, args.eval_every))
         points = sorted(p for p in points if p <= args.steps)
         interval_time, interval_steps = 0.0, 0
+        best_bpb, best_step = float("inf"), None
         for i in range(args.steps + 1):
             if i in points:
                 ev, ev_std = runner.eval_bpb(eval_windows)
@@ -266,6 +267,13 @@ def run(args):
                           f"{'-' if ms is None else f'{ms:.1f}':<8} "
                           f"{runner.alloc_calls():<11} "
                           f"{'-' if vram is None else vram}  {runner.cart_stats()}")
+                # строгий минимум: чекпойнт только когда bpb улучшился,
+                # так что на диске всегда состояние до точки разворота
+                if args.best_checkpoint and ev < best_bpb:
+                    best_bpb, best_step = ev, i
+                    runner.us.save_checkpoint(args.best_checkpoint)
+                    emit(log, f"best checkpoint: {args.best_checkpoint} "
+                              f"step={i} bpb={ev:.4f}")
                 # per-window bpb (те же N_EVAL_WINDOWS окон) для сопряжённых разностей
                 for j, wb in enumerate(runner.last_window_bpb):
                     emit(log, f"perwin {i} {j} {wb:.6f}")
@@ -288,6 +296,8 @@ def run(args):
             emit(log, f"hybrid: owm_consolidated={runner.owm_consolidated} "
                       f"owm_delta_norm mean={sum(owm) / len(owm):.3e} "
                       f"min={min(owm):.3e}")
+        if best_step is not None:
+            emit(log, f"best: step={best_step} bpb={best_bpb:.4f}")
         if runner.loop_ratios:
             emit(log, f"loop: loop_steps={args.loop_steps} loop_norm_ratio")
             emit_ratio_stats(log, "loop_norm_ratio", runner.loop_ratios)
@@ -354,12 +364,18 @@ def main(argv=None):
                    help="сохранить чекпойнт UnifiedStack в этот путь после прогона")
     p.add_argument("--ckpt-every", type=int, default=0,
                    help="периодический чекпойнт каждые N шагов (<path>.stepN); 0 - выкл")
+    p.add_argument("--best-checkpoint", default=None,
+                   help="перезаписывать этот чекпойнт строго при улучшении eval bpb "
+                        "(сохраняется состояние до точки разворота)")
     p.add_argument("--eval-every", type=int, default=0,
                    help="eval каждые N шагов; 0 - только {0,50,100,конец}")
+    p.add_argument("--max-steps", type=int, default=150,
+                   help="жёсткий лимит --steps (бюджет прогона); поднимать сознательно")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
-    if args.steps > 150:
-        p.error("--steps > 150 запрещено (бюджет прогона)")
+    if args.steps > args.max_steps:
+        p.error(f"--steps > {args.max_steps} запрещено (бюджет прогона; "
+                f"поднимите --max-steps сознательно)")
     run(args)
 
 

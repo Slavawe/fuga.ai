@@ -46,7 +46,7 @@ def _make(lib, seed=0):
 def _numpy_model(hg, p=None):
     """numpy-эталон, параметры которого скопированы из HourglassStack (или p)."""
     from fuga.hourglass import Hourglass
-    m = Hourglass(dim_byte=D_BYTE, dim_mid=D_MID, trunk_layers=LAYERS, seed=999)
+    m = Hourglass(dim_byte=D_BYTE, dim_mid=D_MID, trunk_layers=hg.layers, seed=999)
     if p is None:
         p = hg.params_view()
     db, dm = D_BYTE, D_MID
@@ -96,7 +96,8 @@ def test_forward_matches_reference(lib):
 
 @pytest.mark.parametrize("which", ["conv_b_w", "down_w", "phase", "up_w", "intra_w",
                                   "l0_norm", "l0_conv_w", "l0_gate_w", "l0_a_logit",
-                                  "l0_out_w"])
+                                  "l0_out_w", "conv_b_b", "down_b", "up_b", "intra_b",
+                                  "l0_conv_b", "l0_gate_b"])
 def test_gradients_match_finite_differences(lib, which):
     hg = _make(lib)
     rng = np.random.default_rng(1)
@@ -112,7 +113,12 @@ def test_gradients_match_finite_differences(lib, which):
            "down_w": 4 * db + db + np.arange(db * dm),
            "phase": 4 * db + db + db * dm + dm + np.arange(4 * db),
            "up_w": 4 * db + db + db * dm + dm + 4 * db + np.arange(dm * db),
-           "intra_w": 4 * db + db + db * dm + dm + 4 * db + dm * db + db + np.arange(4 * db)}
+           "intra_w": 4 * db + db + db * dm + dm + 4 * db + dm * db + db + np.arange(4 * db),
+           "conv_b_b": 4 * db + np.arange(db),
+           "down_b": 4 * db + db + db * dm + np.arange(dm),
+           "up_b": 4 * db + db + db * dm + dm + 4 * db + dm * db + np.arange(db),
+           "intra_b": 4 * db + db + db * dm + dm + 4 * db + dm * db + db + 4 * db
+                      + np.arange(db)}
     if which.startswith("l0_"):
         lo = int(lib.fuga_cuda_hourglass_layer_off(db, dm, 0))
         part = which[3:]
@@ -276,3 +282,37 @@ def test_spacebyte_backward_dx(lib):
                                        dtype=np.float32), dy.ravel()))
         num[i] = (lp - lm) / (2 * eps)
     np.testing.assert_allclose(dx[sel], num, rtol=2e-2, atol=2e-3)
+
+
+def test_gradients_two_layers(lib):
+    """2 слоя: градиент слоя 0 должен учитывать проход через слой 1."""
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=2, seed=0, chunking="spacebyte")
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    tok = _tokens(3)
+    dy = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    hg.forward(x, tokens=tok)
+    hg.backward(dy)
+    grads = hg.grads_view()
+    lo = int(lib.fuga_cuda_hourglass_layer_off(D_BYTE, D_MID, 0))
+    sel = lo + 12 * D_MID + np.arange(D_MID * D_MID)  # out_w слоя 0
+    # параметры CUDA-стека как float64-массив: numpy-эталон через FD обязан
+    # стартовать с тех же весов, что и аналитический градиент CUDA
+    p = hg.params_view().astype(np.float64)
+    eps = 1e-5
+    x64 = x.astype(np.float64)
+    dy64 = dy.astype(np.float64)
+
+    def loss(pv):
+        m_ref = _numpy_model(hg, pv.astype(np.float32))
+        return float(np.dot(_numpy_out_spacebyte(m_ref, x64, tok).ravel(), dy64.ravel()))
+
+    num = np.zeros(len(sel))
+    for i, pi in enumerate(sel):
+        pp = p.copy(); pp[pi] += eps
+        pm = p.copy(); pm[pi] -= eps
+        num[i] = (loss(pp) - loss(pm)) / (2 * eps)
+    np.testing.assert_allclose(grads[sel], num, rtol=2e-2, atol=2e-3,
+                               err_msg="градиент out_w слоя 0 (через слой 1)")
