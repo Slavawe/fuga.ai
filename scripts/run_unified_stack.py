@@ -30,7 +30,7 @@ sys.path.insert(0, ROOT)
 
 from fuga.cartridge_bridge import CartridgeBridge  # noqa: E402
 from fuga.telemetry import (DEFAULT_DB, compare_runs, finish_run,  # noqa: E402
-                            init_run, log_step, log_windows, set_best)
+                            init_run, log_step, log_windows, resume_run, set_best)
 from fuga.unified_stack import UnifiedStack  # noqa: E402
 
 LN2 = math.log(2.0)
@@ -100,7 +100,12 @@ class Runner:
                                hnet=args.hnet, ratio_lambda=args.ratio_lambda,
                                hnet_init_mix=args.init_mix,
                                context_mode=args.context_mode,
+                               jspace=args.jspace,
+                               jepa_lambda=args.jepa_lambda,
+                               coh_lambda=args.coh_lambda,
                                cartridge=cartridge)
+        self.jepa_losses = []
+        self.coh_losses = []
         self.owm_delta = []
         self.owm_consolidated = 0
         self.loop_ratios = []
@@ -163,6 +168,10 @@ class Runner:
                 self.boundary_ratios.append(m["boundary_ratio"])
             if m["cos_loss"] == m["cos_loss"]:
                 self.cos_losses.append(m["cos_loss"])
+            if m["jepa_loss"] == m["jepa_loss"]:
+                self.jepa_losses.append(m["jepa_loss"])
+            if m["coh_loss"] == m["coh_loss"]:
+                self.coh_losses.append(m["coh_loss"])
             return m
         return self._backbone_step(window, target, pos)
 
@@ -193,6 +202,12 @@ class Runner:
         if us.hnet is not None:
             dy_seq = us.hnet.backward(dy_seq)
         dx_np = us._loop_backward(dy_seq)
+        jepa_loss = getattr(us.stack, "last_jepa_loss", float("nan"))
+        coh_loss = getattr(us.stack, "last_coh_loss", float("nan"))
+        if jepa_loss == jepa_loss:
+            self.jepa_losses.append(jepa_loss)
+        if coh_loss == coh_loss:
+            self.coh_losses.append(coh_loss)
 
         us._w_dw_update(prefix_bits, dx_np)
         grad_norm_vsa = float(np.linalg.norm(us._w_dw))
@@ -209,6 +224,7 @@ class Runner:
                 "bpb": byte_loss / LN2, "vsa_nnz": vsa_nnz,
                 "grad_norm_vsa_proj": grad_norm_vsa,
                 "grad_norm_mamba": grad_norm_mamba, "cos_loss": cos_loss,
+                "jepa_loss": jepa_loss, "coh_loss": coh_loss,
                 "alloc_calls": int(us.lib.fuga_cuda_step_alloc_calls())}
 
 
@@ -239,6 +255,27 @@ def emit_ratio_stats(log, name, rows, target=None):
                   f"max={hi:.4f} last10={last:.4f}{extra}")
 
 
+def lr_factor(step, steps, warmup=0, final_frac=1.0):
+    """Множитель LR: линейный warmup, затем косинус до final_frac·lr.
+
+    warmup=0 и final_frac=1 - постоянный LR (прежнее поведение).
+    """
+    if warmup > 0 and step < warmup:
+        return (step + 1) / warmup
+    span = max(steps - warmup, 1)
+    t = min(max((step - warmup) / span, 0.0), 1.0)
+    return final_frac + (1.0 - final_frac) * 0.5 * (1.0 + math.cos(math.pi * t))
+
+
+def _apply_lr_schedule(args, us, step):
+    """Пересчитать LR всех оптимизаторов на шаге step (мутирует us.*_lr)."""
+    if args.lr_warmup == 0 and args.lr_final == 1.0:
+        return
+    f = lr_factor(step, args.steps, args.lr_warmup, args.lr_final)
+    us.stack_lr = args.lr_mamba * f
+    us.head_lr = 1e-3 * f
+
+
 def run(args):
     data = load_corpus(args.data)
     eval_data = load_corpus(args.eval_data) if args.eval_data else data
@@ -250,9 +287,17 @@ def run(args):
         cartridge = CartridgeBridge(args.cartridge, min_sim=args.min_sim,
                                     max_prebuffer=args.max_prebuffer)
     runner = Runner(args, cartridge=cartridge)
+    first_step = 0
+    if args.resume:
+        hdr = runner.us.load_checkpoint(args.resume)
+        first_step = runner.us.step_count
+        if first_step > args.steps:
+            raise ValueError(f"--resume: чекпойнт на шаге {first_step} > --steps {args.steps}")
 
     log = open(args.log, "a", encoding="utf-8") if args.log else None
     try:
+        if args.resume:
+            emit(log, f"resume: {args.resume} step={first_step}")
         emit(log, f"=== config={args.config} context_mode={args.context_mode} "
                   f"steps={args.steps} seed={args.seed} "
                   f"L={args.L} lr_mamba={args.lr_mamba} lr_jepa={args.lr_jepa} "
@@ -262,7 +307,9 @@ def run(args):
                   f"data={args.data} eval_data={args.eval_data or args.data} "
                   f"eval_windows={args.eval_windows} "
                   f"cartridge={args.cartridge or '-'} min_sim={args.min_sim} "
-                  f"max_prebuffer={args.max_prebuffer} ===")
+                  f"max_prebuffer={args.max_prebuffer} "
+                  f"jspace={args.jspace} jepa_lambda={args.jepa_lambda} "
+                  f"coh_lambda={args.coh_lambda} ===")
         if args.lr_jepa != 0.01 or args.lr_kan != 0.01:
             emit(log, "примечание: lr_jepa/lr_kan не применяются - H-JEPA вынесен "
                       "из step(), hc_step не принимает lr из step()")
@@ -272,17 +319,23 @@ def run(args):
         points = {0, 50, 100, args.steps}
         if args.eval_every > 0:
             points.update(range(0, args.steps + 1, args.eval_every))
-        points = sorted(p for p in points if p <= args.steps)
+        points = sorted(p for p in points if first_step <= p <= args.steps)
         interval_time, interval_steps = 0.0, 0
         best_bpb, best_step = float("inf"), None
+        if args.resume and os.path.exists(args.best_checkpoint or ""):
+            # минимум до возобновления неизвестен из чекпойнта - не перезаписываем
+            best_bpb = -float("inf")
         train_bpb = [None]  # bpb последнего обучающего шага (для телеметрии)
         tele_db, run_id = None, None
         if not args.no_db:
             run_id = args.run_id or time.strftime("%Y%m%d_%H%M%S") + "_" + args.config
-            init_run(tele_db := args.db, run_id, args.context_mode,
-                     vars(args), train_path=args.data, eval_path=args.eval_data)
+            if args.resume:
+                resume_run(tele_db := args.db, run_id)
+            else:
+                init_run(tele_db := args.db, run_id, args.context_mode,
+                         vars(args), train_path=args.data, eval_path=args.eval_data)
             emit(log, f"telemetry: {args.db} run_id={run_id}")
-        for i in range(args.steps + 1):
+        for i in range(first_step, args.steps + 1):
             if i in points:
                 ev, ev_std = runner.eval_bpb(eval_windows)
                 ms = (interval_time / interval_steps * 1000.0
@@ -334,6 +387,7 @@ def run(args):
                 if i == args.steps:
                     break
             w, t, pos = train[i % len(train)]
+            _apply_lr_schedule(args, runner.us, i)
             t0 = time.perf_counter()
             m = runner.step(w, t, pos)
             interval_time += time.perf_counter() - t0
@@ -371,6 +425,16 @@ def run(args):
             emit(log, f"kd: cos_loss mean="
                       f"{sum(runner.cos_losses) / len(runner.cos_losses):.6f} "
                       f"n={len(runner.cos_losses)} lambda_cos={args.lambda_cos}")
+        if runner.jepa_losses:
+            emit(log, f"jepa: loss mean="
+                      f"{sum(runner.jepa_losses) / len(runner.jepa_losses):.6f} "
+                      f"last10={sum(runner.jepa_losses[-10:]) / min(10, len(runner.jepa_losses)):.6f} "
+                      f"n={len(runner.jepa_losses)} lambda={args.jepa_lambda}")
+        if runner.coh_losses:
+            emit(log, f"coh: loss mean="
+                      f"{sum(runner.coh_losses) / len(runner.coh_losses):.6f} "
+                      f"last10={sum(runner.coh_losses[-10:]) / min(10, len(runner.coh_losses)):.6f} "
+                      f"n={len(runner.coh_losses)} lambda={args.coh_lambda}")
         if args.checkpoint:
             runner.us.save_checkpoint(args.checkpoint)
             emit(log, f"checkpoint: {args.checkpoint}")
@@ -409,6 +473,16 @@ def main(argv=None):
     p.add_argument("--config", choices=("backbone", "full"), default="full")
     p.add_argument("--context-mode", choices=("mamba", "hourglass"), default="mamba",
                    help="контекстный модуль стека: Mamba или Hourglass/SpaceByte")
+    p.add_argument("--jspace", action="store_true",
+                   help="J-Space Hub (K=24, Top-8) в узком месте Hourglass")
+    p.add_argument("--jepa-lambda", type=float, default=0.0,
+                   help="вес JEPA-лосса на J-векторе (требует --jspace)")
+    p.add_argument("--coh-lambda", type=float, default=0.0,
+                   help="вес штрафа когерентности слотов J-хаба (требует --jspace)")
+    p.add_argument("--lr-warmup", type=int, default=0,
+                   help="линейный разогрев LR на N шагов (0 - без расписания)")
+    p.add_argument("--lr-final", type=float, default=1.0,
+                   help="доля LR в конце косинусного затухания (1.0 - постоянный LR)")
     p.add_argument("--loop-steps", type=int, default=1,
                    help="итераций петли по MambaStack (>=1)")
     p.add_argument("--hnet", action="store_true",
@@ -421,6 +495,8 @@ def main(argv=None):
     p.add_argument("--log", default=None)
     p.add_argument("--checkpoint", default=None,
                    help="сохранить чекпойнт UnifiedStack в этот путь после прогона")
+    p.add_argument("--resume", default=None,
+                   help="продолжить из чекпойнта: шаги идут от сохранённого step_count")
     p.add_argument("--ckpt-every", type=int, default=0,
                    help="периодический чекпойнт каждые N шагов (<path>.stepN); 0 - выкл")
     p.add_argument("--best-checkpoint", default=None,

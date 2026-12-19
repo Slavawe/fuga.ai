@@ -15,7 +15,19 @@ SDR_WORDS = 128
 _KERNELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CUDA_LIB = os.path.join(_ROOT, "cpp", "cuda", "build", "libfuga_cuda.so")
-_CUDA_ARENA_BYTES = 2048 * 1024 * 1024  # 40M-стек: веса+градиенты+2 момента не влезают в 512 МБ
+def _arena_bytes():
+    """Размер резидентной арены: FUGA_ARENA_MIB (MiB), по умолчанию 2048.
+
+    Арена одна на процесс (fuga_cuda_init глобален), поэтому размер задаётся
+    окружением до старта: на 6 GB GPU - 2048, на T4 15 GB - 9216.
+    """
+    mib = int(os.environ.get("FUGA_ARENA_MIB", "2048"))
+    if mib <= 0:
+        raise ValueError(f"FUGA_ARENA_MIB должен быть > 0, есть {mib}")
+    return mib * 1024 * 1024
+
+
+_CUDA_ARENA_BYTES = _arena_bytes()  # 40M-стек: веса+градиенты+2 момента не влезают в 512 МБ
 
 
 def cuda_available():

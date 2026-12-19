@@ -80,7 +80,8 @@ class UnifiedStack:
                  hybrid_every=0, lambda_cos=0.0, consolidate_every=32,
                  kd_lr=1e-3, kd_cache=None, loop_steps=1, loop_lr=1e-2,
                  hnet=False, hnet_lr=1e-3, ratio_lambda=0.2,
-                 hnet_init_mix=INIT_MIX, cartridge=None):
+                 hnet_init_mix=INIT_MIX, cartridge=None, jspace=False,
+                 jepa_lambda=0.0, coh_lambda=0.0):
         if not (backend == "cuda" and context_mode in ("mamba", "hourglass")):
             raise ValueError("UnifiedStack: нужен backend='cuda', "
                              "context_mode='mamba'|'hourglass'")
@@ -149,12 +150,17 @@ class UnifiedStack:
         self.jepa = JepaWorldModule(self.ws)
         # стек - сразу за раскладкой воркспейса в той же арене
         self.stack_offset = _align256(self.ws._cuda_layout_bytes)
+        if (jepa_lambda or coh_lambda) and not (context_mode == "hourglass" and jspace):
+            raise ValueError("jepa_lambda/coh_lambda требуют context_mode='hourglass' "
+                             "и jspace=True")
         if context_mode == "hourglass":
             # Пирамида 256 -> 64 -> 256: Db = dim байтового входа, Dm - середина.
             self.stack = HourglassStack(
                 self.lib, self.stack_offset, L=L, dim_byte=dim,
                 dim_mid=max(dim // 2, 4), layers=layers, seed=seed,
-                chunking="spacebyte")
+                chunking="spacebyte", jspace=jspace)
+            self.stack.lambda_cos = float(jepa_lambda)
+            self.stack.coh_lambda = float(coh_lambda)
             self.stack_len = self.stack.end - self.stack_offset
         else:
             self.stack = MambaStack(self.lib, self.stack_offset, dim=dim, layers=layers,
@@ -614,6 +620,8 @@ class UnifiedStack:
             "owm_delta_norm": owm_delta_norm,
             "owm_consolidated": owm_consolidated,
             "cos_loss": cos_loss,
+            "jepa_loss": getattr(self.stack, "last_jepa_loss", float("nan")),
+            "coh_loss": getattr(self.stack, "last_coh_loss", float("nan")),
             "chunk_ratio": self.hnet.chunk_ratio if self.hnet is not None else float("nan"),
             "chunk_count": self.hnet.chunk_count if self.hnet is not None else 0,
             "boundary_ratio": (self.hnet.boundary_ratio if self.hnet is not None

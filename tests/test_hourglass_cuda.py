@@ -326,10 +326,248 @@ def test_ctypes_abi_argtypes_match_c(lib):
     недетерминированные rc=-1/rc=-3 в длинных и параллельных прогонах.
     """
     _make(lib)
-    assert len(lib.fuga_cuda_hourglass_forward_arena.argtypes) == 8
-    assert len(lib.fuga_cuda_hourglass_backward_arena.argtypes) == 10
-    assert len(lib.fuga_cuda_hourglass_forward_spacebyte_arena.argtypes) == 9
-    assert len(lib.fuga_cuda_hourglass_backward_spacebyte_arena.argtypes) == 11
+    assert len(lib.fuga_cuda_hourglass_forward_arena.argtypes) == 9
+    assert len(lib.fuga_cuda_hourglass_backward_arena.argtypes) == 11
+    assert len(lib.fuga_cuda_hourglass_forward_spacebyte_arena.argtypes) == 10
+    assert len(lib.fuga_cuda_hourglass_backward_spacebyte_arena.argtypes) == 12
     assert len(lib.fuga_cuda_hourglass_p_floats.argtypes) == 3
     assert len(lib.fuga_cuda_hourglass_ws_floats.argtypes) == 4
     assert len(lib.fuga_cuda_hourglass_layer_off.argtypes) == 3
+    assert len(lib.fuga_cuda_hourglass_js_off.argtypes) == 3
+
+
+def _numpy_out_spacebyte_js(m, x, tokens):
+    """SpaceByte-выход эталона с J-Space Hub в узком месте (после ствола)."""
+    from fuga.hourglass import P, _causal_depthwise_conv, _segment_mean, _segment_repeat
+    from fuga.hourglass import chunk_starts
+    L = x.shape[0]
+    h_byte = _causal_depthwise_conv(x, m.conv_byte_w, m.conv_byte_b)
+    starts = chunk_starts(tokens.astype(np.int64), L // P)
+    h_mid = _segment_mean(h_byte, starts) @ m.down_w + m.down_b
+    h_trunk = h_mid
+    for p in m.trunk:
+        h_trunk = m._trunk_block(h_trunk, p)
+    h_trunk = m.jspace.forward(h_trunk)
+    h_shift = np.concatenate([np.zeros_like(h_trunk[:1]), h_trunk[:-1]])
+    up = _segment_repeat(h_shift, starts, L) @ m.up_w + m.up_b
+    up = up + m.phase[np.arange(L) % P]
+    return _causal_depthwise_conv(up, m.intra_w, m.intra_b) + h_byte
+
+
+def _js_model(hg, p=None):
+    """numpy-эталон с J-Space, параметры хаба - из p CUDA-стека (или пробной)."""
+    from fuga.hourglass import JSpaceHub
+    m = _numpy_model(hg, p)
+    m.jspace = JSpaceHub(D_MID, slots=24, topk=8, seed=0)
+    if p is None:
+        p = hg.params_view()
+    lo = int(hg.lib.fuga_cuda_hourglass_js_off(D_BYTE, D_MID, hg.layers))
+    dm = D_MID
+    c = lo
+    m.jspace.U = p[c:c + dm * 24].reshape(dm, 24).astype(np.float64); c += dm * 24
+    m.jspace.b = p[c:c + 24].astype(np.float64); c += 24
+    m.jspace.W_g = p[c:c + dm * dm].reshape(dm, dm).astype(np.float64); c += dm * dm
+    m.jspace.b_g = p[c:c + dm].astype(np.float64); c += dm
+    m.jspace.W_b = p[c:c + dm * dm].reshape(dm, dm).astype(np.float64); c += dm * dm
+    m.jspace.b_b = p[c:c + dm].astype(np.float64); c += dm
+    m.jspace.W_pred = p[c:c + dm * dm].reshape(dm, dm).astype(np.float64)
+    return m
+
+
+def test_jspace_forward_matches_reference(lib):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte", jspace=True)
+    tok = _tokens(4)
+    x = np.random.default_rng(4).standard_normal((256, D_BYTE)).astype(np.float32)
+    got = np.frombuffer(hg.forward(x, tokens=tok), dtype=np.float32).reshape(256, D_BYTE)
+    ref = _numpy_out_spacebyte_js(_js_model(hg), x.astype(np.float64), tok)
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("which", ["js_U", "js_b", "js_W_g", "js_b_g", "js_W_b",
+                                  "js_b_b", "down_w"])
+def test_jspace_gradients_match_finite_differences(lib, which):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte", jspace=True)
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    tok = _tokens(5)
+    dy = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    hg.forward(x, tokens=tok)
+    hg.backward(dy)
+    grads = hg.grads_view()
+    dm = D_MID
+    lo = int(lib.fuga_cuda_hourglass_js_off(D_BYTE, dm, hg.layers))
+    sub = {"U": (0, dm * 24), "b": (dm * 24, 24), "W_g": (dm * 24 + 24, dm * dm),
+           "b_g": (dm * 24 + 24 + dm * dm, dm),
+           "W_b": (dm * 24 + 24 + dm * dm + dm, dm * dm),
+           "b_b": (dm * 24 + 24 + dm * dm + dm + dm * dm, dm)}
+    if which.startswith("js_"):
+        off, cnt = sub[which[3:]]
+        sel = lo + off + np.arange(cnt)
+    else:
+        sel = 4 * D_BYTE + D_BYTE + np.arange(D_BYTE * dm)  # down_w
+    p = hg.params_view()
+    eps = 1e-5
+    x64, dy64 = x.astype(np.float64), dy.astype(np.float64)
+
+    def loss(pv):
+        return float(np.dot(_numpy_out_spacebyte_js(_js_model(hg, pv), x64, tok).ravel(),
+                            dy64.ravel()))
+
+    num = np.zeros(len(sel))
+    for i, pi in enumerate(sel):
+        pp = p.copy(); pp[pi] += eps
+        pm = p.copy(); pm[pi] -= eps
+        num[i] = (loss(pp) - loss(pm)) / (2 * eps)
+    np.testing.assert_allclose(grads[sel], num, rtol=2e-2, atol=2e-3,
+                               err_msg=f"градиент {which}")
+
+
+def test_jspace_jepa_loss_matches_reference(lib):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte", jspace=True)
+    hg.lambda_cos = 0.3
+    tok = _tokens(7)
+    x = np.random.default_rng(7).standard_normal((256, D_BYTE)).astype(np.float32)
+    dy = np.random.default_rng(8).standard_normal((256, D_BYTE)).astype(np.float32)
+    hg.forward(x, tokens=tok)
+    hg.backward(dy)
+    m = _js_model(hg)
+    m.jspace.lambda_cos = hg.lambda_cos
+    _numpy_out_spacebyte_js(m, x.astype(np.float64), tok)
+    ref = m.jspace.jepa_loss()
+    assert np.isfinite(hg.last_jepa_loss)
+    np.testing.assert_allclose(hg.last_jepa_loss, ref, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("which", ["js_W_pred", "js_W_b", "js_U"])
+def test_jspace_jepa_gradients_match_finite_differences(lib, which):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte", jspace=True)
+    lam = 0.5
+    hg.lambda_cos = lam
+    rng = np.random.default_rng(9)
+    x = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    tok = _tokens(9)
+    dy = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    hg.forward(x, tokens=tok)
+    hg.backward(dy)
+    grads = hg.grads_view()
+    dm = D_MID
+    lo = int(lib.fuga_cuda_hourglass_js_off(D_BYTE, dm, hg.layers))
+    sub = {"U": (0, dm * 24),
+           "W_b": (dm * 24 + 24 + dm * dm + dm, dm * dm),
+           "W_pred": (dm * 24 + 24 + 2 * dm * dm + 2 * dm, dm * dm)}
+    off, cnt = sub[which[3:]]
+    sel = lo + off + np.arange(cnt)
+    p = hg.params_view().astype(np.float64)
+    eps = 1e-5
+    x64, dy64 = x.astype(np.float64), dy.astype(np.float64)
+
+    # цель JEPA - stop-grad: в параметрическом FD j_{m+1} зависит от p, но
+    # аналитический backward её не дифференцирует, поэтому фиксируем её здесь
+    m_base = _js_model(hg)
+    _numpy_out_spacebyte_js(m_base, x64, tok)
+    tgt = m_base.jspace.j[1:].copy()
+
+    def loss(pv):
+        m_ref = _js_model(hg, pv)
+        out = _numpy_out_spacebyte_js(m_ref, x64, tok)
+        pred = m_ref.jspace.j[:-1] @ m_ref.jspace.W_pred.T
+        num = np.sum(pred * tgt, axis=-1)
+        den = (np.linalg.norm(pred, axis=-1) * np.linalg.norm(tgt, axis=-1) + 1e-12)
+        jloss = lam * float(np.mean(1.0 - num / den))
+        return float(np.dot(out.ravel(), dy64.ravel())) + jloss
+
+    num = np.zeros(len(sel))
+    for i, pi in enumerate(sel):
+        pp = p.copy(); pp[pi] += eps
+        pm = p.copy(); pm[pi] -= eps
+        num[i] = (loss(pp) - loss(pm)) / (2 * eps)
+    np.testing.assert_allclose(grads[sel], num, rtol=2e-2, atol=2e-3,
+                               err_msg=f"JEPA-градиент {which}")
+
+
+def test_jspace_coh_loss_matches_reference(lib):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte", jspace=True)
+    hg.coh_lambda = 0.7
+    tok = _tokens(10)
+    x = np.random.default_rng(10).standard_normal((256, D_BYTE)).astype(np.float32)
+    dy = np.random.default_rng(11).standard_normal((256, D_BYTE)).astype(np.float32)
+    hg.forward(x, tokens=tok)
+    hg.backward(dy)
+    m = _js_model(hg)
+    m.jspace.lambda_coh = hg.coh_lambda
+    _numpy_out_spacebyte_js(m, x.astype(np.float64), tok)
+    ref = m.jspace.coherence_penalty()
+    assert np.isfinite(hg.last_coh_loss)
+    np.testing.assert_allclose(hg.last_coh_loss, ref, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("which", ["js_U", "js_b"])
+def test_jspace_coh_gradients_match_finite_differences(lib, which):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte", jspace=True)
+    lam = 0.7
+    hg.coh_lambda = lam
+    rng = np.random.default_rng(12)
+    x = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    tok = _tokens(12)
+    dy = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    hg.forward(x, tokens=tok)
+    hg.backward(dy)
+    grads = hg.grads_view()
+    dm = D_MID
+    lo = int(lib.fuga_cuda_hourglass_js_off(D_BYTE, dm, hg.layers))
+    sub = {"U": (0, dm * 24), "b": (dm * 24, 24)}
+    off, cnt = sub[which[3:]]
+    sel = lo + off + np.arange(cnt)
+    p = hg.params_view().astype(np.float64)
+    eps = 1e-5
+    x64, dy64 = x.astype(np.float64), dy.astype(np.float64)
+
+    def loss(pv):
+        m_ref = _js_model(hg, pv)
+        m_ref.jspace.lambda_coh = lam
+        out = _numpy_out_spacebyte_js(m_ref, x64, tok)
+        return float(np.dot(out.ravel(), dy64.ravel())) + m_ref.jspace.coherence_penalty()
+
+    num = np.zeros(len(sel))
+    for i, pi in enumerate(sel):
+        pp = p.copy(); pp[pi] += eps
+        pm = p.copy(); pm[pi] -= eps
+        num[i] = (loss(pp) - loss(pm)) / (2 * eps)
+    np.testing.assert_allclose(grads[sel], num, rtol=2e-2, atol=2e-3,
+                               err_msg=f"coh-градиент {which}")
+
+
+def test_jspace_backward_dx(lib):
+    from fuga.hourglass_stack import HourglassStack
+    hg = HourglassStack(lib, 0, L=256, dim_byte=D_BYTE, dim_mid=D_MID,
+                        layers=LAYERS, seed=0, chunking="spacebyte", jspace=True)
+    rng = np.random.default_rng(6)
+    x = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    tok = _tokens(6)
+    dy = rng.standard_normal((256, D_BYTE)).astype(np.float32)
+    hg.forward(x, tokens=tok)
+    dx = np.frombuffer(hg.backward(dy), dtype=np.float32)
+    eps = 1e-2
+    sel = rng.choice(256 * D_BYTE, 8, replace=False)
+    num = np.zeros(len(sel))
+    for i, j in enumerate(sel):
+        xp = x.ravel().copy(); xp[j] += eps
+        lp = float(np.dot(np.frombuffer(hg.forward(xp.reshape(256, D_BYTE), tokens=tok),
+                                       dtype=np.float32), dy.ravel()))
+        xm = x.ravel().copy(); xm[j] -= eps
+        lm = float(np.dot(np.frombuffer(hg.forward(xm.reshape(256, D_BYTE), tokens=tok),
+                                       dtype=np.float32), dy.ravel()))
+        num[i] = (lp - lm) / (2 * eps)
+    np.testing.assert_allclose(dx[sel], num, rtol=2e-2, atol=2e-3)

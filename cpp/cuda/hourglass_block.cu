@@ -26,6 +26,13 @@
 
 extern "C" float *fuga_cuda_arena_ptr(void);
 
+// J-Space Hub: слоты, Top-K и предел Dm для локальных массивов ядер.
+static const int kJSlots = 24;
+static const int kJTop = 8;
+// локальные массивы ядер хаба: Dm рабочей модели = dim/2 = 384 (L=256, dim=768),
+// поэтому 512, а не «с запасом на глаз»; K ограничен kJSlots.
+static const int kJMaxDm = 512;
+
 namespace {
 
 __device__ float hg_sigmoid(float v) { return 1.0f / (1.0f + expf(-v)); }
@@ -99,6 +106,249 @@ __global__ void hg_gemm_dB(const float *A, const float *dC, float *dB, float *db
         float s = 0.0f;
         for (int m = 0; m < M; ++m) s += dC[m * N + n];
         atomicAdd(&dbias[n], s);
+    }
+}
+
+// J-Space Broadcast Hub (узкое место, после ствола): для каждой строки m
+//   z = h[m]·U + b; a = ReLU(z); Top-K по индексам; j = a·Uᵀ;
+//   h_out = h·(1 + tanh(j·W_g + b_g)) + (j·W_b + b_b).
+// Одна нить на строку: K слотов и Dm малы, гонок нет (строка - только своя).
+__device__ static int jspace_topk(const float *row, int K, int topk, int *idx) {
+    for (int k = 0; k < topk; ++k) idx[k] = -1;  // idx[k] - k-й максимум
+    for (int i = 0; i < K; ++i) {
+        float v = row[i];
+        if (v <= 0.0f) continue;
+        int pos = topk;
+        for (int k = 0; k < topk; ++k) {
+            if (idx[k] >= 0 && v == row[idx[k]]) { pos = topk; break; }  // как stable argsort
+            if (idx[k] < 0 || v > row[idx[k]]) { pos = k; break; }
+        }
+        if (pos < topk) {
+            for (int k = topk - 1; k > pos; --k) idx[k] = idx[k - 1];
+            idx[pos] = i;
+        }
+    }
+    return 0;
+}
+
+// forward: h [M,Dm] -> alpha [M,K], jh [M,Dm], h_j [M,Dm].
+__global__ void hg_jspace_fwd(const float *h, const float *p, int M, int Dm,
+                              int K, int topk, float *alpha, float *jh,
+                              float *h_j) {
+    int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M) return;
+    const float *U = p;                 // [Dm, K]
+    const float *b = U + Dm * K;        // [K]
+    const float *W_g = b + K;           // [Dm, Dm]
+    const float *b_g = W_g + Dm * Dm;
+    const float *W_b = b_g + Dm;
+    const float *b_b = W_b + Dm * Dm;
+    float z[kJSlots];
+    for (int i = 0; i < K; ++i) {
+        float acc = b[i];
+        for (int c = 0; c < Dm; ++c) acc += h[m * Dm + c] * U[c * K + i];
+        z[i] = fmaxf(acc, 0.0f);
+    }
+    int idx[kJSlots];
+    jspace_topk(z, K, topk, idx);
+    for (int i = 0; i < K; ++i) alpha[m * K + i] = 0.0f;
+    for (int k = 0; k < topk; ++k)
+        if (idx[k] >= 0) alpha[m * K + idx[k]] = z[idx[k]];
+    float jv[kJMaxDm];
+    for (int o = 0; o < Dm; ++o) {
+        float acc = 0.0f;
+        for (int i = 0; i < K; ++i) acc += alpha[m * K + i] * U[o * K + i];
+        jv[o] = acc;
+        jh[m * Dm + o] = acc;
+    }
+    for (int o = 0; o < Dm; ++o) {
+        float g = b_g[o], bb = b_b[o];
+        for (int c = 0; c < Dm; ++c) {
+            g += jv[c] * W_g[c * Dm + o];
+            bb += jv[c] * W_b[c * Dm + o];
+        }
+        h_j[m * Dm + o] = h[m * Dm + o] * (1.0f + tanhf(g)) + bb;
+    }
+}
+
+// backward: d_out [M,Dm] -> d_h [M,Dm] (+ атомарно в dp: U, b, W_g, b_g, W_b, b_b).
+__global__ void hg_jspace_bwd(const float *h, const float *d_out, const float *p,
+                              const float *alpha, const float *jh, int M, int Dm,
+                              int K, int topk, float *d_h, float *d_jh, float *dp) {
+    int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M) return;
+    const float *U = p;
+    const float *b = U + Dm * K;
+    const float *W_g = b + K;
+    const float *b_g = W_g + Dm * Dm;
+    const float *W_b = b_g + Dm;
+    float *dU = dp;
+    float *db = dU + Dm * K;
+    float *dW_g = db + K;
+    float *db_g = dW_g + Dm * Dm;
+    float *dW_b = db_g + Dm;
+    float *db_b = dW_b + Dm * Dm;
+    float tanh_g[kJMaxDm], d_pre[kJMaxDm];
+    for (int o = 0; o < Dm; ++o) {
+        float g = b_g[o];
+        for (int c = 0; c < Dm; ++c) g += jh[m * Dm + c] * W_g[c * Dm + o];
+        tanh_g[o] = tanhf(g);
+        d_pre[o] = d_out[m * Dm + o] * h[m * Dm + o] * (1.0f - tanh_g[o] * tanh_g[o]);
+    }
+    // d_j = d_out·W_bᵀ + d_pre·W_gᵀ; JEPA-ядро правит d_j на месте до разброса
+    for (int c = 0; c < Dm; ++c) {
+        float acc = 0.0f;
+        for (int o = 0; o < Dm; ++o) {
+            acc += d_out[m * Dm + o] * W_b[c * Dm + o];
+            acc += d_pre[o] * W_g[c * Dm + o];
+        }
+        d_jh[m * Dm + c] = acc;
+    }
+    for (int o = 0; o < Dm; ++o) {
+        // присваивание (не +=): d_h - выход bwd1 и вход bwd2, мусор арены
+        // от предыдущего прогона не должен протекать в градиент
+        d_h[m * Dm + o] = d_out[m * Dm + o] * (1.0f + tanh_g[o]);
+        for (int c = 0; c < Dm; ++c) {
+            atomicAdd(&dW_g[c * Dm + o], jh[m * Dm + c] * d_pre[o]);
+            atomicAdd(&dW_b[c * Dm + o], jh[m * Dm + c] * d_out[m * Dm + o]);
+        }
+        atomicAdd(&db_g[o], d_pre[o]);
+        atomicAdd(&db_b[o], d_out[m * Dm + o]);
+    }
+}
+
+// второй проход хаба после JEPA: разброс готового d_j по dU/db/d_h
+__global__ void hg_jspace_bwd2(const float *h, const float *p, const float *alpha,
+                               const float *d_jh, int M, int Dm, int K, float *d_h,
+                               float *dp) {
+    int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M) return;
+    const float *U = p;
+    float *dU = dp;
+    float *db = dU + Dm * K;
+    // d_alpha = d_j·Uᵀ; d_z = d_alpha·mask·(z>0), z берём ReLU-preimage: alpha>0
+    float d_a[kJSlots];
+    for (int i = 0; i < K; ++i) {
+        d_a[i] = 0.0f;
+        if (alpha[m * K + i] <= 0.0f) continue;
+        for (int c = 0; c < Dm; ++c) d_a[i] += d_jh[m * Dm + c] * U[c * K + i];
+    }
+    for (int c = 0; c < Dm; ++c) {
+        float acc = 0.0f;
+        for (int i = 0; i < K; ++i) acc += d_a[i] * U[c * K + i];
+        d_h[m * Dm + c] += acc;  // путь через z -> h
+        for (int i = 0; i < K; ++i) {
+            if (d_a[i] == 0.0f) continue;
+            atomicAdd(&dU[c * K + i], d_a[i] * h[m * Dm + c]
+                      + d_jh[m * Dm + c] * alpha[m * K + i]);
+        }
+    }
+    for (int i = 0; i < K; ++i)
+        if (d_a[i] != 0.0f) atomicAdd(&db[i], d_a[i]);
+}
+
+// Штраф когерентности слотов: lambda_coh · Σ_{i,k} A_ik g_ik²,
+// A = alphaᵀalpha / M, g = UᵀU - I (как в numpy-эталоне JSpaceHub).
+// tail[2] - значение штрафа (пишет нить 0), tail[3] - lambda_coh.
+// Градиент: dU += 4λ·A g U напрямую и через z (alpha>0):
+// d_z_mi = 2λ/M·Σ_k alpha_mk g_ik²; d_h += d_z·Uᵀ; dU += hᵀ·d_z; db += d_z.
+__global__ void hg_jspace_coh(const float *h, const float *p, const float *alpha,
+                              int M, int Dm, float *d_h, float *dp, float *tail) {
+    int i = threadIdx.x;
+    float lambda_coh = tail[3];
+    if (lambda_coh == 0.0f) return;
+    __shared__ float G[kJSlots * kJSlots];
+    __shared__ float A[kJSlots * kJSlots];
+    const float *U = p;
+    float *dU = dp;
+    float *db = dU + Dm * kJSlots;
+    for (int k = 0; k < kJSlots; ++k) {
+        float acc = 0.0f;
+        for (int c = 0; c < Dm; ++c) acc += U[c * kJSlots + i] * U[c * kJSlots + k];
+        if (i == k) acc -= 1.0f;
+        G[i * kJSlots + k] = acc;
+        float a = 0.0f;
+        for (int m = 0; m < M; ++m) a += alpha[m * kJSlots + i] * alpha[m * kJSlots + k];
+        A[i * kJSlots + k] = a / (float)M;
+    }
+    __syncthreads();
+    if (i == 0) {
+        float loss = 0.0f;
+        for (int a = 0; a < kJSlots; ++a)
+            for (int b = 0; b < kJSlots; ++b) {
+                float g = G[a * kJSlots + b];
+                loss += A[a * kJSlots + b] * g * g;
+            }
+        tail[2] = lambda_coh * loss;
+    }
+    // прямой путь по U: 4λ·Σ_b A_ib g_ib U[:,b]
+    for (int c = 0; c < Dm; ++c) {
+        float acc = 0.0f;
+        for (int b = 0; b < kJSlots; ++b)
+            acc += A[i * kJSlots + b] * G[i * kJSlots + b] * U[c * kJSlots + b];
+        dU[c * kJSlots + i] += 4.0f * lambda_coh * acc;
+    }
+    // путь через alpha -> z -> h
+    float scale = 2.0f * lambda_coh / (float)M;
+    for (int m = 0; m < M; ++m) {
+        if (alpha[m * kJSlots + i] <= 0.0f) continue;
+        float da = 0.0f;
+        for (int k = 0; k < kJSlots; ++k) {
+            float g = G[i * kJSlots + k];
+            da += alpha[m * kJSlots + k] * g * g;
+        }
+        float dz = scale * da;
+        if (dz == 0.0f) continue;
+        atomicAdd(&db[i], dz);
+        for (int c = 0; c < Dm; ++c) {
+            dU[c * kJSlots + i] += dz * h[m * Dm + c];
+            atomicAdd(&d_h[m * Dm + c], dz * U[c * kJSlots + i]);
+        }
+    }
+}
+
+// JEPA-голова: предсказание j_{m+1} из j_m, косинусный лосс с stop-grad на цели.
+// Одна нить на строку (M-1 строк); dW_pred - атомарно; loss - в tail[0].
+__global__ void hg_jspace_jepa(const float *jh, const float *p, int M, int Dm,
+                                float *d_jh, float *dp, float *tail) {
+    int m = blockIdx.x * blockDim.x + threadIdx.x;
+    float lambda_cos = tail[1];  // на устройстве: хостовая память здесь недоступна
+    if (m >= M - 1 || lambda_cos == 0.0f) return;
+    // хвост p: U | b | W_g | b_g | W_b | b_b | W_pred
+    const int64_t wp = (int64_t)Dm * kJSlots + kJSlots + 2 * Dm * Dm + 2 * Dm;
+    const float *W_pred = p + wp;
+    float *dW_pred = dp + wp;
+    // pred = W_pred·j_m; tgt = j_{m+1} (stop-grad)
+    float pred[kJMaxDm];
+    float np2 = 0.0f, nt2 = 0.0f, dot = 0.0f;
+    for (int c = 0; c < Dm; ++c) {
+        float acc = 0.0f;
+        for (int i = 0; i < Dm; ++i) acc += W_pred[c * Dm + i] * jh[m * Dm + i];
+        pred[c] = acc;
+        np2 += acc * acc;
+        nt2 += jh[(m + 1) * Dm + c] * jh[(m + 1) * Dm + c];
+        dot += acc * jh[(m + 1) * Dm + c];
+    }
+    float npd = sqrtf(fmax(np2, 1e-12f)), ntd = sqrtf(fmax(nt2, 1e-12f));
+    float cos = dot / (npd * ntd + 1e-12f);
+    atomicAdd(&tail[0], lambda_cos * (1.0f - cos) / (M - 1));
+    // dL/dcos = -lambda/(M-1); dcos/dpred = tgt/(np·nt) - cos·pred/np²
+    float g = -lambda_cos / (M - 1);
+    for (int c = 0; c < Dm; ++c) {
+        float d_cos = jh[(m + 1) * Dm + c] / (npd * ntd + 1e-12f)
+                      - cos * pred[c] / fmax(np2, 1e-12f);
+        float d_pred = g * d_cos;
+        for (int i = 0; i < Dm; ++i) atomicAdd(&dW_pred[c * Dm + i], d_pred * jh[m * Dm + i]);
+    }
+    // d/dj_m: pred = W_pred·j_m -> d_j += W_predᵀ·d_pred
+    for (int i = 0; i < Dm; ++i) {
+        float acc = 0.0f;
+        for (int c = 0; c < Dm; ++c) {
+            float d_cos = jh[(m + 1) * Dm + c] / (npd * ntd + 1e-12f)
+                          - cos * pred[c] / fmax(np2, 1e-12f);
+            acc += W_pred[c * Dm + i] * (g * d_cos);
+        }
+        d_jh[m * Dm + i] += acc;
     }
 }
 
@@ -326,6 +576,21 @@ static int64_t hg_params_head(int64_t Db, int64_t Dm) {
     return 4 * Db + Db + Db * Dm + Dm + 4 * Db + Dm * Db + Db + 4 * Db + Db;
 }
 
+// J-Space Hub: U[Dm·K] | b[K] | W_g[Dm·Dm] | b_g[Dm] | W_b[Dm·Dm] | b_b[Dm] |
+// W_pred[Dm·Dm] (JEPA-голова). Размер слота K фиксирован (64) - арена
+// статическая, K - параметр ядра.
+
+static int64_t hg_js_params(int64_t Dm) {
+    return Dm * kJSlots + kJSlots + Dm * Dm + Dm + Dm * Dm + Dm + Dm * Dm;
+}
+
+// alpha | jh | h_in (hm до хаба) | d_j (для JEPA-ядра) | tail: loss, lambda_cos
+static int64_t hg_js_ws(int64_t M, int64_t Dm) {
+    return M * kJSlots + 4 * M * Dm + 8;
+}
+
+static bool hg_js_enabled(int64_t js) { return js != 0; }
+
 static int64_t hg_layer_params(int64_t Dm) {
     return 12 * Dm + Dm * Dm;
 }
@@ -341,18 +606,24 @@ static int64_t hg_wsb_floats(int64_t L, int64_t Db, int64_t Dm) {
 
 int64_t fuga_cuda_hourglass_p_floats(int64_t Db, int64_t Dm, int64_t layers) {
     if (Db <= 0 || Dm <= 0 || layers < 0) return -1;
-    return hg_params_head(Db, Dm) + layers * hg_layer_params(Dm);
+    // J-Space Hub входит в арену всегда (js=0/1 только включает ядра):
+    // указатель на блок p не должен зависеть от режима.
+    return hg_params_head(Db, Dm) + layers * hg_layer_params(Dm) + hg_js_params(Dm);
 }
 
 int64_t fuga_cuda_hourglass_layer_off(int64_t Db, int64_t Dm, int64_t li) {
     return hg_params_head(Db, Dm) + li * hg_layer_params(Dm);
 }
 
+int64_t fuga_cuda_hourglass_js_off(int64_t Db, int64_t Dm, int64_t layers) {
+    return hg_params_head(Db, Dm) + layers * hg_layer_params(Dm);
+}
+
 int64_t fuga_cuda_hourglass_ws_floats(int64_t L, int64_t Db, int64_t Dm, int64_t layers) {
     if (L <= 0 || Db <= 0 || Dm <= 0 || layers < 0 || L % 4 != 0) return -1;
     int64_t M = L / 4;
     return 2 * L * Db + M * Db + M * Dm + layers * hg_layer_ws(M, Dm)
-           + hg_wsb_floats(L, Db, Dm);
+           + hg_wsb_floats(L, Db, Dm) + hg_js_ws(M, Dm);
 }
 
 static bool hg_check_args(int64_t x_off, int64_t p_off, int64_t ws_off, int64_t L,
@@ -369,7 +640,8 @@ static bool hg_check_args(int64_t x_off, int64_t p_off, int64_t ws_off, int64_t 
 
 static int hg_forward_impl(int64_t x_off, int64_t p_off, int64_t ws_off,
                            int64_t L, int64_t Db, int64_t Dm,
-                           int64_t layers, int64_t out_off, const int *starts_arena) {
+                           int64_t layers, int64_t out_off, const int *starts_arena,
+                           bool js) {
     if (!hg_check_args(x_off, p_off, ws_off, L, Db, Dm, layers, out_off)) {
         return FUGA_CUDA_BAD_ARG;
     }
@@ -442,6 +714,18 @@ static int hg_forward_impl(int64_t x_off, int64_t p_off, int64_t ws_off,
         hg_add<<<nm, thr>>>(hm, z_scratch, M * Dml);
     }
 
+    float *js_ws = wsb + hg_wsb_floats(L, Db, Dm);
+    if (js) {
+        // J-Space Hub: hm [M, Dm] -> hm на месте (бед-вход сохраняем для
+        // backward); alpha/jh/h_in - чекпойнты
+        const float *jp = p + fuga_cuda_hourglass_js_off(Db, Dm, layers);
+        float *alpha = js_ws;
+        float *jh = alpha + M * kJSlots;
+        float *h_in = jh + M * Dml;
+        cudaMemcpy(h_in, hm, (size_t)M * Dml * 4, cudaMemcpyDeviceToDevice);
+        hg_jspace_fwd<<<nm, thr>>>(hm, jp, M, Dml, kJSlots, kJTop, alpha, jh, hm);
+    }
+
     float *tmp = wsb + 5 * M * Dml;  // backward: d_tmp [M·Db]
     hg_gemm_bias<<<(M * Dbl + thr - 1) / thr, thr>>>(hm, up_w, up_b, tmp, M, Dml, Dbl);
     if (starts_arena) {
@@ -456,26 +740,29 @@ static int hg_forward_impl(int64_t x_off, int64_t p_off, int64_t ws_off,
 
 int fuga_cuda_hourglass_forward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
                                      int64_t L, int64_t Db, int64_t Dm,
-                                     int64_t layers, int64_t out_off) {
-    return hg_forward_impl(x_off, p_off, ws_off, L, Db, Dm, layers, out_off, nullptr);
+                                     int64_t layers, int64_t out_off, int64_t js) {
+    return hg_forward_impl(x_off, p_off, ws_off, L, Db, Dm, layers, out_off, nullptr,
+                           hg_js_enabled(js));
 }
 
 // SpaceByte: starts [M] int32 лежит в арене по starts_off (M = L/4 чанков).
 int fuga_cuda_hourglass_forward_spacebyte_arena(int64_t x_off, int64_t p_off,
                                                int64_t ws_off, int64_t starts_off,
                                                int64_t L, int64_t Db, int64_t Dm,
-                                               int64_t layers, int64_t out_off) {
+                                               int64_t layers, int64_t out_off,
+                                               int64_t js) {
     if (starts_off < 0 || starts_off + (L / 4) * 4 > fuga_cuda_arena_bytes()) {
         return FUGA_CUDA_BAD_ARG;
     }
     const int *starts = (const int *)(fuga_cuda_arena_ptr() + starts_off / 4);
-    return hg_forward_impl(x_off, p_off, ws_off, L, Db, Dm, layers, out_off, starts);
+    return hg_forward_impl(x_off, p_off, ws_off, L, Db, Dm, layers, out_off, starts,
+                           hg_js_enabled(js));
 }
 
 static int hg_backward_impl(int64_t x_off, int64_t p_off, int64_t ws_off,
                             int64_t dy_off, int64_t dp_off, int64_t dx_off,
                             int64_t L, int64_t Db, int64_t Dm,
-                            int64_t layers, const int *starts_arena) {
+                            int64_t layers, const int *starts_arena, bool js) {
     if (!hg_check_args(x_off, p_off, ws_off, L, Db, Dm, layers, dy_off)) {
         return FUGA_CUDA_BAD_ARG;
     }
@@ -549,6 +836,29 @@ static int hg_backward_impl(int64_t x_off, int64_t p_off, int64_t ws_off,
     hg_gemm_dB<<<(M * Dbl + thr - 1) / thr, thr>>>(hm, d_tmp, d_up_w, d_up_w + Dml * Dbl,
                                                   M, Dml, Dbl);
 
+    // 3.5) J-Space Hub стоит между стволом и up, поэтому в обратном порядке
+    // он идёт ДО слоёв ствола: d_hm (после up-пути) -> d_h хаба и d_jp.
+    if (js) {
+        const float *jp = p + fuga_cuda_hourglass_js_off(Db, Dm, layers);
+        float *d_jp = dp + fuga_cuda_hourglass_js_off(Db, Dm, layers);
+        // те же чекпойнты, что писал forward: wsb + wsb_floats(L, Db, Dm)
+        float *js_ws = wsb + hg_wsb_floats(L, Db, Dm);
+        float *alpha = js_ws;
+        float *jh = alpha + M * kJSlots;
+        float *h_in = jh + M * Dml;
+        float *d_jh = h_in + M * Dml;
+        float *tail = d_jh + M * Dml;
+        // d_h нельзя писать поверх d_out: ядро читает d_out после записи d_h
+        hg_jspace_bwd<<<nm, thr>>>(h_in, d_hm, jp, alpha, jh, M, Dml, kJSlots, kJTop,
+                                  d_y, d_jh, d_jp);
+        // lambda_cos задаёт Python в tail[1]; cudaMemset чистит только loss (tail[0])
+        cudaMemset(tail, 0, 4);
+        hg_jspace_jepa<<<nm, thr>>>(jh, jp, M, Dml, d_jh, d_jp, tail);
+        hg_jspace_bwd2<<<nm, thr>>>(h_in, jp, alpha, d_jh, M, Dml, kJSlots, d_y, d_jp);
+        hg_jspace_coh<<<1, kJSlots>>>(h_in, jp, alpha, M, Dml, d_y, d_jp, tail);
+        cudaMemcpy(d_hm, d_y, (size_t)M * Dml * 4, cudaMemcpyDeviceToDevice);
+    }
+
     // 4) слои в обратном порядке: hm_out = hm_in + ssm(gate(conv(rms(hm_in))))·out_w
     for (int li = (int)layers - 1; li >= 0; --li) {
         const float *lp = p + fuga_cuda_hourglass_layer_off(Db, Dm, li);
@@ -619,9 +929,9 @@ static int hg_backward_impl(int64_t x_off, int64_t p_off, int64_t ws_off,
 int fuga_cuda_hourglass_backward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
                                       int64_t dy_off, int64_t dp_off, int64_t dx_off,
                                       int64_t L, int64_t Db, int64_t Dm,
-                                      int64_t layers) {
+                                      int64_t layers, int64_t js) {
     return hg_backward_impl(x_off, p_off, ws_off, dy_off, dp_off, dx_off,
-                            L, Db, Dm, layers, nullptr);
+                            L, Db, Dm, layers, nullptr, hg_js_enabled(js));
 }
 
 int fuga_cuda_hourglass_backward_spacebyte_arena(int64_t x_off, int64_t p_off,
@@ -629,11 +939,11 @@ int fuga_cuda_hourglass_backward_spacebyte_arena(int64_t x_off, int64_t p_off,
                                                 int64_t dy_off, int64_t dp_off,
                                                 int64_t dx_off, int64_t L,
                                                 int64_t Db, int64_t Dm,
-                                                int64_t layers) {
+                                                int64_t layers, int64_t js) {
     if (starts_off < 0 || starts_off + (L / 4) * 4 > fuga_cuda_arena_bytes()) {
         return FUGA_CUDA_BAD_ARG;
     }
     const int *starts = (const int *)(fuga_cuda_arena_ptr() + starts_off / 4);
     return hg_backward_impl(x_off, p_off, ws_off, dy_off, dp_off, dx_off,
-                            L, Db, Dm, layers, starts);
+                            L, Db, Dm, layers, starts, hg_js_enabled(js));
 }

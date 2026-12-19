@@ -109,6 +109,16 @@ def init_run(db, run_id, context_mode, config, train_path=None, eval_path=None):
         conn.close()
 
 
+def resume_run(db, run_id):
+    """Вернуть существующий прогон в RUNNING при продолжении из чекпойнта."""
+    conn = _connect(db)
+    try:
+        conn.execute("UPDATE runs SET status='RUNNING' WHERE run_id=?", (run_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def log_step(db, run_id, step, train_bpb=None, val_bpb=None, val_se=None,
              bpb_indent=None, bpb_syntax=None, bpb_ident=None, windows_over_8=None,
              pre_norm_max=None, grad_norm_preclip=None, step_ms=None):

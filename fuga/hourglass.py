@@ -100,13 +100,107 @@ def _causal_depthwise_conv(x, w, b):
     return out
 
 
+K_SLOTS = 24  # слотов J-буфера по умолчанию
+K_TOP = 8     # сколько из них активны (Top-K конкуренция)
+
+
+class JSpaceHub:
+    """J-Space Broadcast Hub узкого места: alpha >= 0, Top-K, FiLM-broadcast.
+
+    h [M, Dm] -> alpha = TopK(ReLU(h·U + b)) [M, K] -> j = alpha·U^T [M, Dm]
+    -> h_out = h·(1 + tanh(j·W_g + b_g)) + (j·W_b + b_b).
+    Штраф когерентности давит переиспользование одного направления разными
+    слотами; JEPA-голова линейно предсказывает латент следующей позиции.
+    """
+
+    def __init__(self, dim, slots=K_SLOTS, topk=K_TOP, seed=0, lambda_coh=0.02,
+                 lambda_cos=0.1):
+        if not 0 < topk <= slots:
+            raise ValueError(f"topk: нужен 0 < topk <= slots, есть {topk}, {slots}")
+        rng = np.random.default_rng(seed)
+        d = self.dim = int(dim)
+        self.slots = int(slots)
+        self.topk = int(topk)
+        self.lambda_coh = float(lambda_coh)
+        self.lambda_cos = float(lambda_cos)
+        self.U = rng.standard_normal((d, self.slots)) / np.sqrt(d)
+        self.b = np.zeros(self.slots)
+        self.W_g = rng.standard_normal((d, d)) / np.sqrt(d)
+        self.b_g = np.zeros(d)
+        self.W_b = rng.standard_normal((d, d)) / np.sqrt(d)
+        self.b_b = np.zeros(d)
+        self.W_pred = 0.5 * np.eye(d)
+        self.alpha = np.zeros((0, self.slots))
+        self.j = np.zeros((0, d))
+        self._h = self._z = self._mask = None
+
+    def encode(self, h):
+        """h [M, Dm] -> alpha [M, K]: ReLU (неотрицательный конус) + Top-K."""
+        a = np.maximum(h @ self.U + self.b, 0.0)
+        if self.topk < self.slots:
+            # Top-K конкуренция: порог - topk-е наибольшее значение строки
+            thr = np.sort(a, axis=-1)[:, -self.topk][:, None]
+            a = np.where(a >= thr, a, 0.0)
+        return a
+
+    def forward(self, h):
+        """h [M, Dm] -> h с FiLM-модуляцией от J-вектора; копит alpha/j."""
+        z = h @ self.U + self.b
+        a = np.maximum(z, 0.0)
+        if self.topk < self.slots:
+            # точный Top-K по индексам: порог >= при ничьих держал бы больше K
+            idx = np.argsort(-a, axis=-1, kind="stable")[:, :self.topk]
+            mask = np.zeros_like(a, dtype=bool)
+            np.put_along_axis(mask, idx, True, axis=-1)
+            a = np.where(mask, a, 0.0)
+        else:
+            mask = np.ones_like(a, dtype=bool)
+        j = a @ self.U.T
+        self.alpha, self.j = a, j
+        self._h, self._z, self._mask = h, z, mask
+        return h * (1.0 + np.tanh(j @ self.W_g + self.b_g)) + (j @ self.W_b + self.b_b)
+
+    def backward(self, d_out):
+        """d_out [M, Dm] = dL/d(h_out) -> (d_h, grads по параметрам хаба)."""
+        tanh_g = np.tanh(self.j @ self.W_g + self.b_g)
+        d_pre_g = d_out * self._h * (1.0 - tanh_g * tanh_g)
+        d_j = d_out @ self.W_b.T + d_pre_g @ self.W_g.T
+        grads = {"W_g": self.j.T @ d_pre_g, "b_g": d_pre_g.sum(0),
+                 "W_b": self.j.T @ d_out, "b_b": d_out.sum(0)}
+        d_h = d_out * (1.0 + tanh_g)
+        d_z = (d_j @ self.U) * self._mask * (self._z > 0.0)  # ReLU + Top-K маска
+        grads["U"] = d_j.T @ self.alpha + self._h.T @ d_z
+        grads["b"] = d_z.sum(0)
+        return d_h + d_z @ self.U.T, grads
+
+    def coherence_penalty(self):
+        """lambda_coh · Σ_{i≠k} mean_m(alpha_mi alpha_mk) (u_i·u_k)^2 >= 0."""
+        g = self.U.T @ self.U - np.eye(self.slots)  # косинусы базисов без диагонали
+        pair = (self.alpha.T @ self.alpha) / max(len(self.alpha), 1)
+        return self.lambda_coh * float(np.sum(pair * g * g))
+
+    def jepa_loss(self):
+        """lambda_cos · mean_t (1 - cos(W_pred·j_t, j_{t+1})) - цель планирования.
+
+        Будущий латент участвует только в лоссе, не в forward-выходе (причинность).
+        """
+        if len(self.j) < 2:
+            return 0.0
+        pred = self.j[:-1] @ self.W_pred.T
+        tgt = self.j[1:]
+        num = np.sum(pred * tgt, axis=-1)
+        den = (np.linalg.norm(pred, axis=-1) * np.linalg.norm(tgt, axis=-1) + 1e-12)
+        return self.lambda_cos * float(np.mean(1.0 - num / den))
+
+
 class Hourglass:
     """numpy-референс Hourglass-пирамиды 256 -> 64 -> 256."""
 
     def __init__(self, dim_byte=32, dim_mid=16, trunk_layers=2, seed=0,
-                 chunking="fixed"):
+                 chunking="fixed", jspace=False, j_slots=K_SLOTS, j_topk=K_TOP):
         """chunking: 'fixed' - h_byte[::P] (P=4); 'spacebyte' - сегментные пулы
-        по детерминированной маске разделителей (см. chunk_starts)."""
+        по детерминированной маске разделителей (см. chunk_starts).
+        jspace=True - J-Space Broadcast Hub в узком месте (после ствола)."""
         self.dim_byte = int(dim_byte)
         self.dim_mid = int(dim_mid)
         self.trunk_layers = int(trunk_layers)
@@ -135,6 +229,7 @@ class Hourglass:
         self.head_gain = np.ones(db)
         self.head_w = param(db, 256, scale=1.0 / np.sqrt(db))
         self.head_b = np.zeros(256)
+        self.jspace = JSpaceHub(dm, j_slots, j_topk, seed=seed + 1) if jspace else None
         self.trunk = []
         for _ in range(self.trunk_layers):
             self.trunk.append({
@@ -180,6 +275,8 @@ class Hourglass:
             h_trunk = h_mid
             for p in self.trunk:
                 h_trunk = self._trunk_block(h_trunk, p)
+            if self.jspace is not None:
+                h_trunk = self.jspace.forward(h_trunk)
             # сводка чанка j отдаётся только чанку j+1: среднее по чанку
             # включает его конец, поэтому без сдвига утекло бы будущее
             h_shift = np.concatenate([np.zeros_like(h_trunk[:1]), h_trunk[:-1]])
@@ -190,6 +287,8 @@ class Hourglass:
             h_trunk = h_mid
             for p in self.trunk:
                 h_trunk = self._trunk_block(h_trunk, p)
+            if self.jspace is not None:
+                h_trunk = self.jspace.forward(h_trunk)
             up = np.repeat(h_trunk, P, axis=0) @ self.up_w + self.up_b
             up = up + self.phase[np.arange(L) % P]
         h_up = _causal_depthwise_conv(up, self.intra_w, self.intra_b) + h_byte

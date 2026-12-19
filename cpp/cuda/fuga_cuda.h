@@ -160,14 +160,17 @@ int64_t fuga_cuda_step_alloc_calls(void);
 int64_t fuga_cuda_hourglass_p_floats(int64_t Db, int64_t Dm, int64_t layers);
 int64_t fuga_cuda_hourglass_ws_floats(int64_t L, int64_t Db, int64_t Dm, int64_t layers);
 int64_t fuga_cuda_hourglass_layer_off(int64_t Db, int64_t Dm, int64_t li);
+/* J-Space Hub в p: U[Dm·24] | b[24] | W_g | b_g | W_b | b_b | W_pred [Dm·Dm]. */
+int64_t fuga_cuda_hourglass_js_off(int64_t Db, int64_t Dm, int64_t layers);
+/* js != 0 - включить J-Space Hub в узком месте (forward и backward вместе). */
 int fuga_cuda_hourglass_forward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
                                      int64_t L, int64_t Db, int64_t Dm,
-                                     int64_t layers, int64_t out_off);
+                                     int64_t layers, int64_t out_off, int64_t js);
 /* dx обнуляется внутри; dp - накопленные градиенты (обнуляются внутри). */
 int fuga_cuda_hourglass_backward_arena(int64_t x_off, int64_t p_off, int64_t ws_off,
                                       int64_t dy_off, int64_t dp_off, int64_t dx_off,
                                       int64_t L, int64_t Db, int64_t Dm,
-                                      int64_t layers);
+                                      int64_t layers, int64_t js);
 
 /* SpaceByte-разбиение: starts [M=L/4] int32 в арене - начала чанков
  * (starts[0]=0, возрастают; хвост последнего чанка - до L). Тот же
@@ -175,13 +178,14 @@ int fuga_cuda_hourglass_backward_arena(int64_t x_off, int64_t p_off, int64_t ws_
 int fuga_cuda_hourglass_forward_spacebyte_arena(int64_t x_off, int64_t p_off,
                                                int64_t ws_off, int64_t starts_off,
                                                int64_t L, int64_t Db, int64_t Dm,
-                                               int64_t layers, int64_t out_off);
+                                               int64_t layers, int64_t out_off,
+                                               int64_t js);
 int fuga_cuda_hourglass_backward_spacebyte_arena(int64_t x_off, int64_t p_off,
                                                 int64_t ws_off, int64_t starts_off,
                                                 int64_t dy_off, int64_t dp_off,
                                                 int64_t dx_off, int64_t L,
                                                 int64_t Db, int64_t Dm,
-                                                int64_t layers);
+                                                int64_t layers, int64_t js);
 
 #ifdef __cplusplus
 }
